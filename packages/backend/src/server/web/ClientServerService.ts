@@ -908,38 +908,27 @@ export class ClientServerService {
 		});
 
 		fastify.get('/flush', async (request, reply) => {
-			let sendHeader = true;
+			reply.header('Cache-Control', 'no-store');
+			reply.header('Referrer-Policy', 'same-origin');
+			return await HtmlTemplateService.replyHtml(reply, FlushPage({ confirmed: false }));
+		});
 
-			if (request.headers['origin']) {
-				try {
-					const originURL = new URL(request.headers['origin']);
-					if (originURL.protocol !== 'https:') { // Clear-Site-Data only supports https
-						sendHeader = false;
-					}
-					if (originURL.host !== configUrl.host) {
-						sendHeader = false;
-					}
-				} catch {
-					// `Origin: null` など
-					sendHeader = false;
-				}
+		fastify.post('/flush', async (request, reply) => {
+			reply.header('Cache-Control', 'no-store');
+
+			// Require the browser's exact origin even when Fetch Metadata is unavailable.
+			const { origin, 'sec-fetch-dest': dest, 'sec-fetch-mode': mode } = request.headers;
+			if (origin !== configUrl.origin ||
+				(dest != null && dest !== 'document') ||
+				(mode != null && mode !== 'navigate')) {
+				return reply.code(403).send('Confirm the request from the /flush page.');
 			}
 
-			// このページがサブリソースとして（fetchなど経由で）読み込まれた場合には送出しない
-			const secFetchDest = request.headers['sec-fetch-dest'];
-			if (secFetchDest != null && secFetchDest !== 'document') {
-				sendHeader = false;
-			}
-			const secFetchMode = request.headers['sec-fetch-mode'];
-			if (secFetchMode != null && secFetchMode !== 'navigate') {
-				sendHeader = false;
-			}
-
-			if (sendHeader) {
+			if (configUrl.protocol === 'https:') {
 				reply.header('Clear-Site-Data', '"*"');
 			}
-			reply.header('Set-Cookie', 'http-flush-failed=1; Path=/flush; Max-Age=60');
-			return await HtmlTemplateService.replyHtml(reply, FlushPage());
+			reply.header('Set-Cookie', 'http-flush-failed=1; Path=/flush; Max-Age=60; SameSite=Strict');
+			return await HtmlTemplateService.replyHtml(reply, FlushPage({ confirmed: true }));
 		});
 
 		// streamingに非WebSocketリクエストが来た場合にbase htmlをキャシュ付きで返すと、Proxy等でそのパスがキャッシュされておかしくなる
