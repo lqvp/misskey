@@ -4,6 +4,7 @@
  */
 
 import { Test } from '@nestjs/testing';
+import type { EntityManager, Repository } from 'typeorm';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { mockDeep, mockReset } from 'vitest-mock-extended';
 import type { FollowingsRepository, FollowRequestsRepository, MiFollowing, MiFollowRequest, MiMeta, UserProfilesRepository, UsersRepository } from '@/models/_.js';
@@ -17,7 +18,9 @@ import { ApRendererService } from '@/core/activitypub/ApRendererService.js';
 import { QueueService } from '@/core/QueueService.js';
 import { UtilityService } from '@/core/UtilityService.js';
 import { CacheService } from '@/core/CacheService.js';
-import type { UserBlockingService } from '@/core/UserBlockingService.js';
+import { MiBlocking } from '@/models/Blocking.js';
+import { MiFollowing as Following } from '@/models/Following.js';
+import { MiFollowRequest as FollowRequest } from '@/models/FollowRequest.js';
 
 describe('鍵解除時のフォローリクエスト承認', () => {
 	let service: UserFollowingService;
@@ -42,6 +45,16 @@ describe('鍵解除時のフォローリクエスト承認', () => {
 		const module = await Test.createTestingModule({
 			providers: [
 				UserFollowingService,
+				{
+					provide: DI.db,
+					useValue: {
+						transaction: async (_isolation: string, run: (manager: EntityManager) => unknown) => await run({
+							query: vi.fn(),
+							getRepository: (entity: typeof MiBlocking | typeof FollowRequest) =>
+								entity === MiBlocking ? { existsBy: vi.fn().mockResolvedValue(false) } : requests,
+						} as unknown as EntityManager),
+					},
+				},
 				{ provide: DI.usersRepository, useValue: users },
 				{ provide: DI.userProfilesRepository, useValue: profiles },
 				{ provide: DI.followRequestsRepository, useValue: requests },
@@ -110,7 +123,16 @@ describe('Undo / Reject が元の Follow アクティビティの ID を参照�
 	const utility = mockDeep<UtilityService>();
 	const queue = mockDeep<QueueService>();
 	const cache = mockDeep<CacheService>();
-	const blocking = mockDeep<UserBlockingService>();
+	const blocks = mockDeep<Repository<MiBlocking>>();
+	const manager = {
+		query: vi.fn(),
+		getRepository: (entity: typeof MiBlocking | typeof Following | typeof FollowRequest): unknown => {
+			if (entity === MiBlocking) return blocks;
+			if (entity === Following) return followings;
+			if (entity === FollowRequest) return requests;
+			throw new Error('Unexpected repository');
+		},
+	} as unknown as EntityManager;
 
 	const localUser = {
 		id: 'local', host: null, uri: null, inbox: null, sharedInbox: null, movedToUri: null,
@@ -133,7 +155,7 @@ describe('Undo / Reject が元の Follow アクティビティの ID を参照�
 		mockReset(utility);
 		mockReset(queue);
 		mockReset(cache);
-		mockReset(blocking);
+		mockReset(blocks);
 
 		const module = await Test.createTestingModule({
 			providers: [
@@ -148,7 +170,8 @@ describe('Undo / Reject が元の Follow アクティビティの ID を参照�
 				{ provide: UtilityService, useValue: utility },
 				{ provide: QueueService, useValue: queue },
 				{ provide: CacheService, useValue: cache },
-				{ provide: 'UserBlockingService', useValue: blocking },
+				{ provide: 'UserBlockingService', useValue: {} },
+				{ provide: DI.db, useValue: { transaction: async (_isolation: string, run: (manager: EntityManager) => unknown) => await run(manager) } },
 			],
 		}).useMocker(() => mockDeep()).compile();
 		service = module.get(UserFollowingService);
@@ -162,6 +185,8 @@ describe('Undo / Reject が元の Follow アクティビティの ID を参照�
 		utility.isUriLocal.mockImplementation(uri => uri.startsWith(`${LOCAL_URL}/`));
 		users.findOneByOrFail.mockResolvedValue({ movedToUri: null } as MiUser);
 		followings.insert.mockResolvedValue({} as never);
+		followings.delete.mockResolvedValue({ affected: 1, raw: [] });
+		requests.delete.mockResolvedValue({ affected: 1, raw: [] });
 		cache.userProfileCache.fetch.mockResolvedValue({ followedMessage: null } as never);
 	});
 
@@ -182,11 +207,34 @@ describe('Undo / Reject が元の Follow アクティビティの ID を参照�
 			expect(followings.insert).toHaveBeenCalledWith(expect.objectContaining({ requestId: REMOTE_FOLLOW_ID }));
 		});
 
+		test('rejects an inbound Follow when the database has a block', async () => {
+			users.findOneByOrFail.mockResolvedValueOnce(remoteUser).mockResolvedValueOnce(localUser);
+			blocks.existsBy.mockResolvedValue(true);
+
+			await service.follow(remoteUser, localUser, { requestId: REMOTE_FOLLOW_ID });
+
+			expect(followings.insert).not.toHaveBeenCalled();
+			expect(requests.insert).not.toHaveBeenCalled();
+			expect(lastDelivered()?.type).toBe('Reject');
+			expect(lastDelivered()?.object.id).toBe(REMOTE_FOLLOW_ID);
+		});
+
+		test('does not accept a request while either account has blocked the other', async () => {
+			requests.findOneBy.mockResolvedValue({ id: 'req1', requestId: REMOTE_FOLLOW_ID } as MiFollowRequest);
+			blocks.existsBy.mockResolvedValue(true);
+
+			await expect(service.acceptFollowRequest(localUser, remoteUser)).rejects.toMatchObject({
+				id: '8884c2dd-5795-4ac9-b27e-6a01d38190f9',
+			});
+
+			expect(followings.insert).not.toHaveBeenCalled();
+			expect(queue.deliver).not.toHaveBeenCalled();
+		});
+
 		test('フォロー済みのリモートユーザーから再度 Follow を受け取ったとき、保存する Follow の ID を更新する', async () => {
 			const newFollowId = 'https://remote.example/follows/2';
 			users.findOneByOrFail.mockResolvedValueOnce(remoteUser).mockResolvedValueOnce(localUser);
-			blocking.checkBlocked.mockResolvedValue(false);
-			followings.exists.mockResolvedValue(true);
+			followings.existsBy.mockResolvedValue(true);
 
 			await service.follow(remoteUser, localUser, { requestId: newFollowId });
 
