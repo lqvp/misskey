@@ -6,13 +6,13 @@
 import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { Brackets, In, IsNull } from 'typeorm';
+import type { DataSource, Repository } from 'typeorm';
 import type { MiLocalUser, MiPartialLocalUser, MiPartialRemoteUser, MiRemoteUser, MiUser } from '@/models/User.js';
 import { IdentifiableError } from '@/misc/identifiable-error.js';
 import { QueueService } from '@/core/QueueService.js';
 import PerUserFollowingChart from '@/core/chart/charts/per-user-following.js';
 import { GlobalEventService } from '@/core/GlobalEventService.js';
 import { IdService } from '@/core/IdService.js';
-import { isDuplicateKeyValueError } from '@/misc/is-duplicate-key-value-error.js';
 import { shouldRequireFollowApprovalByAccountAge } from '@/misc/should-require-follow-approval-by-account-age.js';
 import InstanceChart from '@/core/chart/charts/instance.js';
 import { FederatedInstanceService } from '@/core/FederatedInstanceService.js';
@@ -27,6 +27,11 @@ import { UserBlockingService } from '@/core/UserBlockingService.js';
 import { CacheService } from '@/core/CacheService.js';
 import type { Config } from '@/config.js';
 import { AccountMoveService } from '@/core/AccountMoveService.js';
+import { MiBlocking } from '@/models/Blocking.js';
+import { MiFollowing } from '@/models/Following.js';
+import { MiFollowRequest } from '@/models/FollowRequest.js';
+import { MiUserProfile } from '@/models/UserProfile.js';
+import { withRelationshipLock } from '@/misc/with-relationship-lock.js';
 import { UtilityService } from '@/core/UtilityService.js';
 import type { ThinUser } from '@/queue/types.js';
 import Logger from '../logger.js';
@@ -45,6 +50,7 @@ type Remote = MiRemoteUser | {
 	inbox: MiRemoteUser['inbox'];
 };
 type Both = Local | Remote;
+type FollowParticipant = Pick<MiUser, 'id' | 'host' | 'uri' | 'inbox' | 'sharedInbox'>;
 
 @Injectable()
 export class UserFollowingService implements OnModuleInit {
@@ -52,6 +58,9 @@ export class UserFollowingService implements OnModuleInit {
 
 	constructor(
 		private moduleRef: ModuleRef,
+
+		@Inject(DI.db)
+		private db: DataSource,
 
 		@Inject(DI.config)
 		private config: Config,
@@ -123,180 +132,153 @@ export class UserFollowingService implements OnModuleInit {
 			throw new Error('Remote user cannot follow remote user.');
 		}
 
-		// check blocking
-		const [blocking, blocked] = await Promise.all([
-			this.userBlockingService.checkBlocked(follower.id, followee.id),
-			this.userBlockingService.checkBlocked(followee.id, follower.id),
-		]);
+		const pair = { followerId: follower.id, followeeId: followee.id };
+		const remoteInbound = this.userEntityService.isRemoteUser(follower) && this.userEntityService.isLocalUser(followee);
+		let moveAutoAccept: boolean | undefined;
 
-		if (this.userEntityService.isRemoteUser(follower) && this.userEntityService.isLocalUser(followee) && blocked) {
-			// リモートフォローを受けてブロックしていた場合は、エラーにするのではなくRejectを送り返しておしまい。
-			const content = this.apRendererService.addContext(this.apRendererService.renderReject(this.apRendererService.renderFollow(follower, followee, requestId), followee));
-			this.queueService.deliver(followee, content, follower.inbox, false);
-			return;
-		} else if (this.userEntityService.isRemoteUser(follower) && this.userEntityService.isLocalUser(followee) && blocking) {
-			// リモートフォローを受けてブロックされているはずの場合だったら、ブロック解除しておく。
-			await this.userBlockingService.unblock(follower, followee);
-		} else {
-			// それ以外は単純に例外
-			if (blocking) throw new IdentifiableError('710e8fb0-b8c3-4922-be49-d5d93d8e6a6e', 'blocking');
-			if (blocked) throw new IdentifiableError('3338392a-f764-498d-8855-db939dcf8c48', 'blocked');
-		}
+		for (;;) {
+			const afterCommit = await withRelationshipLock(this.db, follower.id, followee.id, async manager => {
+				const blocks = manager.getRepository(MiBlocking);
+				const followings = manager.getRepository(MiFollowing);
+				const [blocking, blocked] = await Promise.all([
+					blocks.findOneBy({ blockerId: follower.id, blockeeId: followee.id }),
+					blocks.existsBy({ blockerId: followee.id, blockeeId: follower.id }),
+				]);
 
-		if (await this.followingsRepository.exists({
-			where: {
-				followerId: follower.id,
-				followeeId: followee.id,
-			},
-		})) {
-			// すでにフォロー関係が存在している場合
-			if (this.userEntityService.isRemoteUser(follower) && this.userEntityService.isLocalUser(followee)) {
-				if (requestId != null) {
-					// 以後の Reject が最新の Follow を参照するように更新しておく
-					await this.followingsRepository.update({
-						followerId: follower.id,
-						followeeId: followee.id,
-					}, { requestId });
+				if (remoteInbound && blocked) {
+					return () => {
+						const content = this.apRendererService.addContext(this.apRendererService.renderReject(this.apRendererService.renderFollow(follower, followee, requestId), followee));
+						this.queueService.deliver(followee, content, follower.inbox, false);
+					};
+				}
+				if (blocking && !remoteInbound) throw new IdentifiableError('710e8fb0-b8c3-4922-be49-d5d93d8e6a6e', 'blocking');
+				if (blocked) throw new IdentifiableError('3338392a-f764-498d-8855-db939dcf8c48', 'blocked');
+
+				const alreadyFollowing = await followings.existsBy(pair);
+				if (alreadyFollowing && !remoteInbound) {
+					throw new IdentifiableError('ec3f65c0-a9d1-47d9-8791-b2e7b9dcdced', 'already following');
 				}
 
-				// リモート → ローカル: acceptを送り返しておしまい
-				this.deliverAccept(follower, followee, requestId);
-				return;
-			}
-			if (this.userEntityService.isLocalUser(follower)) {
-				// ローカル → リモート/ローカル: 例外
-				throw new IdentifiableError('ec3f65c0-a9d1-47d9-8791-b2e7b9dcdced', 'already following');
-			}
-		}
+				// A remote Follow supersedes a block previously sent by that
+				// remote follower. A block by the local followee always wins.
+				if (alreadyFollowing) {
+					if (blocking) await blocks.delete(blocking.id);
+					// Keep future Rejects tied to the latest remote Follow.
+					if (requestId != null) await followings.update(pair, { requestId });
+					return async () => {
+						if (blocking) this.userBlockingService.publishUnblock(blocking, follower, followee);
+						if (remoteInbound) await this.deliverAccept(follower, followee, requestId);
+					};
+				}
 
-		const followeeProfile = await this.userProfilesRepository.findOneByOrFail({ userId: followee.id });
-		const requiresApprovalByAccountAge = this.userEntityService.isLocalUser(followee) && shouldRequireFollowApprovalByAccountAge(
-			followeeProfile,
-			this.userEntityService.isRemoteUser(follower),
-			// For remote users, the ID records when this server first discovered them.
-			this.idService.parse(follower.id).date,
-		);
-		// フォロー対象が鍵アカウントである or
-		// フォロー対象の設定でフォロワーのアカウント作成後の期間が不足している or
-		// フォロワーがBotであり、フォロー対象がBotからのフォローに慎重である or
-		// フォロワーがローカルユーザーであり、フォロー対象がリモートユーザーである or
-		// フォロワーがローカルユーザーであり、フォロー対象がサイレンスされているサーバーである
-		// 上記のいずれかに当てはまる場合はすぐフォローせずにフォローリクエストを発行しておく
-		if (
-			followee.isLocked ||
-			requiresApprovalByAccountAge ||
-			(followeeProfile.carefulBot && follower.isBot) ||
-			(this.userEntityService.isLocalUser(follower) && this.userEntityService.isRemoteUser(followee) && process.env.FORCE_FOLLOW_REMOTE_USER_FOR_TESTING !== 'true') ||
-			(this.userEntityService.isLocalUser(followee) && this.userEntityService.isRemoteUser(follower) && this.utilityService.isSilencedHost(this.meta.silencedHosts, follower.host))
-		) {
-			let autoAccept = false;
+				const followeeProfile = await manager.getRepository(MiUserProfile).findOneByOrFail({ userId: followee.id });
+				const requiresApprovalByAccountAge = this.userEntityService.isLocalUser(followee) && shouldRequireFollowApprovalByAccountAge(
+					followeeProfile,
+					this.userEntityService.isRemoteUser(follower),
+					// For remote users, the ID records when this server first discovered them.
+					this.idService.parse(follower.id).date,
+				);
+				// フォロー対象が鍵アカウントである or
+				// フォロー対象の設定でフォロワーのアカウント作成後の期間が不足している or
+				// フォロワーがBotであり、フォロー対象がBotからのフォローに慎重である or
+				// フォロワーがローカルユーザーであり、フォロー対象がリモートユーザーである or
+				// フォロワーがローカルユーザーであり、フォロー対象がサイレンスされているサーバーである
+				// 上記のいずれかに当てはまる場合はすぐフォローせずにフォローリクエストを発行しておく
+				const needsApproval = (
+					followee.isLocked ||
+					requiresApprovalByAccountAge ||
+					(followeeProfile.carefulBot && follower.isBot) ||
+					(this.userEntityService.isLocalUser(follower) && this.userEntityService.isRemoteUser(followee) && process.env.FORCE_FOLLOW_REMOTE_USER_FOR_TESTING !== 'true') ||
+					(this.userEntityService.isLocalUser(followee) && this.userEntityService.isRemoteUser(follower) && this.utilityService.isSilencedHost(this.meta.silencedHosts, follower.host))
+				);
 
-			// 鍵アカウントであっても、既にフォローされていた場合はスルー
-			const isFollowing = await this.followingsRepository.exists({
-				where: {
-					followerId: follower.id,
-					followeeId: followee.id,
-				},
+				const autoAccept = needsApproval && this.userEntityService.isLocalUser(followee) &&
+					followeeProfile.autoAcceptFollowed && await followings.existsBy({ followerId: followee.id, followeeId: follower.id });
+				if (needsApproval && !autoAccept && followee.isLocked && moveAutoAccept === undefined) {
+					// Account move verification may fetch remote actors. Release the
+					// lock and recheck the pair after that verification completes.
+					return null;
+				}
+
+				if (blocking) await blocks.delete(blocking.id);
+
+				if (needsApproval && !autoAccept && !moveAutoAccept) {
+					if (follower.id === followee.id) return;
+					const requests = manager.getRepository(MiFollowRequest);
+					await requests.delete(pair);
+					const request = {
+						id: this.idService.gen(),
+						...pair,
+						requestId,
+						withReplies,
+						...this.followingEndpoints(follower, followee),
+					};
+					await requests.insert(request);
+					return () => {
+						if (blocking) this.userBlockingService.publishUnblock(blocking, follower, followee);
+						this.publishFollowRequest(follower, followee, request.id, requestId);
+					};
+				}
+
+				const inserted = await this.insertFollowingDoc(followings, followee, follower, withReplies, requestId ?? null);
+				await manager.getRepository(MiFollowRequest).delete(pair);
+				return async () => {
+					if (blocking) this.userBlockingService.publishUnblock(blocking, follower, followee);
+					if (inserted) await this.publishFollowing(followee, follower, silent);
+					if (remoteInbound) await this.deliverAccept(follower, followee, requestId);
+				};
 			});
-			if (isFollowing) {
-				autoAccept = true;
-			}
 
-			// フォローしているユーザーは自動承認オプション
-			if (!autoAccept && (this.userEntityService.isLocalUser(followee) && followeeProfile.autoAcceptFollowed)) {
-				const isFollowed = await this.followingsRepository.exists({
-					where: {
-						followerId: followee.id,
-						followeeId: follower.id,
-					},
-				});
-
-				if (isFollowed) autoAccept = true;
-			}
-
-			// Automatically accept if the follower is an account who has moved and the locked followee had accepted the old account.
-			if (followee.isLocked && !autoAccept) {
-				autoAccept = !!(await this.accountMoveService.validateAlsoKnownAs(
-					follower,
-					(oldSrc, newSrc) => this.followingsRepository.exists({
-						where: {
-							followeeId: followee.id,
-							followerId: newSrc.id,
-						},
-					}),
-					true,
-				));
-			}
-
-			if (!autoAccept) {
-				await this.createFollowRequest(follower, followee, requestId, withReplies);
+			if (afterCommit !== null) {
+				await afterCommit?.();
 				return;
 			}
-		}
 
-		await this.insertFollowingDoc(followee, follower, silent, withReplies, requestId ?? null);
-
-		if (this.userEntityService.isRemoteUser(follower) && this.userEntityService.isLocalUser(followee)) {
-			this.deliverAccept(follower, followee, requestId);
+			moveAutoAccept = !!(await this.accountMoveService.validateAlsoKnownAs(
+				follower,
+				(oldSrc, newSrc) => this.followingsRepository.existsBy({ followeeId: followee.id, followerId: newSrc.id }),
+				true,
+			));
 		}
 	}
 
-	@bindThis
-	private async insertFollowingDoc(
-		followee: {
-			id: MiUser['id']; host: MiUser['host']; uri: MiUser['host']; inbox: MiUser['inbox']; sharedInbox: MiUser['sharedInbox']
-		},
-		follower: {
-			id: MiUser['id']; host: MiUser['host']; uri: MiUser['host']; inbox: MiUser['inbox']; sharedInbox: MiUser['sharedInbox']
-		},
-		silent = false,
-		withReplies?: boolean,
-		requestId: string | null = null,
-	): Promise<void> {
-		if (follower.id === followee.id) return;
-
-		let alreadyFollowed = false as boolean;
-
-		await this.followingsRepository.insert({
-			id: this.idService.gen(),
-			followerId: follower.id,
-			followeeId: followee.id,
-			withReplies: withReplies,
-			requestId,
-
-			// 非正規化
+	private followingEndpoints(follower: FollowParticipant, followee: FollowParticipant) {
+		return {
 			followerHost: follower.host,
 			followerInbox: this.userEntityService.isRemoteUser(follower) ? follower.inbox : null,
 			followerSharedInbox: this.userEntityService.isRemoteUser(follower) ? follower.sharedInbox : null,
 			followeeHost: followee.host,
 			followeeInbox: this.userEntityService.isRemoteUser(followee) ? followee.inbox : null,
 			followeeSharedInbox: this.userEntityService.isRemoteUser(followee) ? followee.sharedInbox : null,
-		}).catch(err => {
-			if (isDuplicateKeyValueError(err) && this.userEntityService.isRemoteUser(follower) && this.userEntityService.isLocalUser(followee)) {
-				logger.info(`Insert duplicated ignore. ${follower.id} => ${followee.id}`);
-				alreadyFollowed = true;
-			} else {
-				throw err;
-			}
-		});
+		};
+	}
 
-		this.cacheService.userFollowingsCache.refresh(follower.id);
+	private async insertFollowingDoc(
+		followings: Repository<MiFollowing>,
+		followee: FollowParticipant,
+		follower: FollowParticipant,
+		withReplies?: boolean,
+		requestId: string | null = null,
+	): Promise<boolean> {
+		if (follower.id === followee.id) return false;
+		const pair = { followerId: follower.id, followeeId: followee.id };
+		const alreadyFollowed = this.userEntityService.isRemoteUser(follower) && this.userEntityService.isLocalUser(followee) &&
+			await followings.existsBy(pair);
 
-		const requestExist = await this.followRequestsRepository.exists({
-			where: {
-				followeeId: followee.id,
-				followerId: follower.id,
-			},
-		});
-
-		if (requestExist) {
-			await this.followRequestsRepository.delete({
-				followeeId: followee.id,
-				followerId: follower.id,
+		if (!alreadyFollowed) {
+			await followings.insert({
+				id: this.idService.gen(),
+				...pair,
+				withReplies,
+				requestId,
+				...this.followingEndpoints(follower, followee),
 			});
 		}
+		return !alreadyFollowed;
+	}
 
-		if (alreadyFollowed) return;
+	private async publishFollowing(followee: FollowParticipant, follower: FollowParticipant, silent = false): Promise<void> {
+		this.cacheService.userFollowingsCache.refresh(follower.id);
 
 		// 通知を作成
 		if (follower.host === null) {
@@ -379,23 +361,26 @@ export class UserFollowingService implements OnModuleInit {
 		},
 		silent = false,
 	): Promise<void> {
-		const following = await this.followingsRepository.findOne({
-			relations: {
-				follower: true,
-				followee: true,
-			},
-			where: {
-				followerId: follower.id,
-				followeeId: followee.id,
-			},
-		});
-
-		if (following === null || !following.follower || !following.followee) {
+		const following = await this.deleteFollowing(this.followingsRepository, follower.id, followee.id);
+		if (!following) {
 			logger.warn('フォロー解除がリクエストされましたがフォローしていませんでした');
 			return;
 		}
+		this.publishUnfollowing(following, silent);
+	}
 
-		await this.followingsRepository.delete(following.id);
+	public async deleteFollowing(repo: Repository<MiFollowing>, followerId: string, followeeId: string) {
+		const following = await repo.findOne({
+			relations: { follower: true, followee: true },
+			where: { followerId, followeeId },
+		});
+		if (!following?.follower || !following.followee) return null;
+		const { affected } = await repo.delete(following.id);
+		return affected ? { ...following, follower: following.follower, followee: following.followee } : null;
+	}
+
+	public publishUnfollowing(following: MiFollowing & { follower: MiUser; followee: MiUser }, silent = false) {
+		const { follower, followee } = following;
 
 		this.cacheService.userFollowingsCache.refresh(follower.id);
 
@@ -497,50 +482,7 @@ export class UserFollowingService implements OnModuleInit {
 		}
 	}
 
-	@bindThis
-	public async createFollowRequest(
-		follower: {
-			id: MiUser['id']; host: MiUser['host']; uri: MiUser['host']; inbox: MiUser['inbox']; sharedInbox: MiUser['sharedInbox'];
-		},
-		followee: {
-			id: MiUser['id']; host: MiUser['host']; uri: MiUser['host']; inbox: MiUser['inbox']; sharedInbox: MiUser['sharedInbox'];
-		},
-		requestId?: string,
-		withReplies?: boolean,
-	): Promise<void> {
-		if (follower.id === followee.id) return;
-
-		// check blocking
-		const [blocking, blocked] = await Promise.all([
-			this.userBlockingService.checkBlocked(follower.id, followee.id),
-			this.userBlockingService.checkBlocked(followee.id, follower.id),
-		]);
-
-		if (blocking) throw new Error('blocking');
-		if (blocked) throw new Error('blocked');
-
-		// Remove old follow requests before creating a new one.
-		await this.followRequestsRepository.delete({
-			followeeId: followee.id,
-			followerId: follower.id,
-		});
-
-		const followRequest = await this.followRequestsRepository.insertOne({
-			id: this.idService.gen(),
-			followerId: follower.id,
-			followeeId: followee.id,
-			requestId,
-			withReplies,
-
-			// 非正規化
-			followerHost: follower.host,
-			followerInbox: this.userEntityService.isRemoteUser(follower) ? follower.inbox : undefined,
-			followerSharedInbox: this.userEntityService.isRemoteUser(follower) ? follower.sharedInbox : undefined,
-			followeeHost: followee.host,
-			followeeInbox: this.userEntityService.isRemoteUser(followee) ? followee.inbox : undefined,
-			followeeSharedInbox: this.userEntityService.isRemoteUser(followee) ? followee.sharedInbox : undefined,
-		});
-
+	private publishFollowRequest(follower: MiUser, followee: MiUser, id: string, requestId?: string): void {
 		// Publish receiveRequest event
 		if (this.userEntityService.isLocalUser(followee)) {
 			this.userEntityService.pack(follower.id, followee).then(packed => this.globalEventService.publishMainStream(followee.id, 'receiveFollowRequest', packed));
@@ -555,7 +497,7 @@ export class UserFollowingService implements OnModuleInit {
 		}
 
 		if (this.userEntityService.isLocalUser(follower) && this.userEntityService.isRemoteUser(followee)) {
-			const content = this.apRendererService.addContext(this.apRendererService.renderFollow(follower as MiPartialLocalUser, followee as MiPartialRemoteUser, requestId ?? `${this.config.url}/follows/${followRequest.id}`));
+			const content = this.apRendererService.addContext(this.apRendererService.renderFollow(follower as MiPartialLocalUser, followee as MiPartialRemoteUser, requestId ?? `${this.config.url}/follows/${id}`));
 			this.queueService.deliver(follower, content, followee.inbox, false);
 		}
 	}
@@ -604,21 +546,27 @@ export class UserFollowingService implements OnModuleInit {
 		},
 		follower: MiUser,
 	): Promise<void> {
-		const request = await this.followRequestsRepository.findOneBy({
-			followeeId: followee.id,
-			followerId: follower.id,
+		const { request, inserted } = await withRelationshipLock(this.db, follower.id, followee.id, async manager => {
+			const pair = { followerId: follower.id, followeeId: followee.id };
+			const requests = manager.getRepository(MiFollowRequest);
+			const request = await requests.findOneBy(pair);
+			const blocked = await manager.getRepository(MiBlocking).existsBy([
+				{ blockerId: follower.id, blockeeId: followee.id },
+				{ blockerId: followee.id, blockeeId: follower.id },
+			]);
+			if (request == null || blocked || !(await requests.delete(request.id)).affected) {
+				throw new IdentifiableError('8884c2dd-5795-4ac9-b27e-6a01d38190f9', 'No follow request.');
+			}
+
+			// Keep the original Follow activity ID for Undo and Reject.
+			const followActivityId = this.userEntityService.isLocalUser(follower) && this.userEntityService.isRemoteUser(followee)
+				? this.apRendererService.getLocalFollowRequestActivityId(request)
+				: request.requestId;
+			const inserted = await this.insertFollowingDoc(manager.getRepository(MiFollowing), followee, follower, request.withReplies, followActivityId);
+			return { request, inserted };
 		});
 
-		if (request == null) {
-			throw new IdentifiableError('8884c2dd-5795-4ac9-b27e-6a01d38190f9', 'No follow request.');
-		}
-
-		// 後で Undo / Reject するときに元の Follow を参照できるよう、Follow アクティビティの ID を引き継ぐ
-		const followActivityId = this.userEntityService.isLocalUser(follower) && this.userEntityService.isRemoteUser(followee)
-			? this.apRendererService.getLocalFollowRequestActivityId(request)
-			: request.requestId;
-
-		await this.insertFollowingDoc(followee, follower, false, request.withReplies, followActivityId);
+		if (inserted) await this.publishFollowing(followee, follower);
 
 		if (this.userEntityService.isRemoteUser(follower) && this.userEntityService.isLocalUser(followee)) {
 			this.deliverAccept(follower, followee as MiPartialLocalUser, request.requestId ?? undefined);

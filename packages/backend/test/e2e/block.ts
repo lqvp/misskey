@@ -6,7 +6,7 @@
 process.env.NODE_ENV = 'test';
 
 import * as assert from 'assert';
-import { describe, beforeAll, test, vi } from 'vitest';
+import { describe, beforeAll, expect, test, vi } from 'vitest';
 import { api, castAsError, post, signup } from '../utils.js';
 import type * as misskey from 'misskey-js';
 
@@ -30,6 +30,25 @@ describe('Block', () => {
 		}, alice);
 
 		assert.strictEqual(res.status, 200);
+	});
+
+	test('blocking removes an accepted follow and a pending request in opposite directions', async () => {
+		const blocker = await signup();
+		const blockee = await signup();
+
+		expect((await api('following/create', { userId: blockee.id }, blocker)).status).toBe(200);
+		expect((await api('i/update', { isLocked: true, autoAcceptFollowed: false }, blocker)).status).toBe(200);
+		expect((await api('following/create', { userId: blocker.id }, blockee)).status).toBe(200);
+
+		expect((await api('users/show', { userId: blockee.id }, blocker)).body)
+			.toMatchObject({ isFollowing: true, hasPendingFollowRequestToYou: true });
+		expect((await api('blocking/create', { userId: blockee.id }, blocker)).status).toBe(200);
+
+		expect((await api('users/show', { userId: blockee.id }, blocker)).body)
+			.toMatchObject({ isFollowing: false, hasPendingFollowRequestToYou: false });
+		const accept = await api('following/requests/accept', { userId: blockee.id }, blocker);
+		expect(accept.status).toBe(400);
+		expect(accept.body).toMatchObject({ error: { code: 'NO_FOLLOW_REQUEST' } });
 	});
 
 	test('ブロックされているユーザーをフォローできない', async () => {
