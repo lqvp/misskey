@@ -57,7 +57,6 @@ export class RegistryApiService {
 		}
 
 		if (domain == null) {
-			// TODO: サードパーティアプリが傍受出来てしまうのでどうにかする
 			this.globalEventService.publishMainStream(userId, 'registryUpdated', {
 				scope: scope,
 				key: key,
