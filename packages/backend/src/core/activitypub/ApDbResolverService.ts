@@ -66,7 +66,8 @@ export class ApDbResolverService implements OnApplicationShutdown {
 		const separator = '/';
 
 		const uri = new URL(getApId(value));
-		if (this.utilityService.toPuny(uri.host) !== this.utilityService.toPuny(this.config.host)) {
+		const host = this.utilityService.toPuny(uri.host);
+		if (host === '' || host !== this.utilityService.toPuny(this.config.host)) {
 			return { local: false, uri: uri.href };
 		}
 

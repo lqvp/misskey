@@ -397,6 +397,7 @@ export class ApNoteService {
 	public async extractEmojis(tags: IObject | IObject[], host: string): Promise<MiEmoji[]> {
 		// eslint-disable-next-line no-param-reassign
 		host = this.utilityService.toPuny(host);
+		if (host === '') return [];
 
 		const eomjiTags = toArray(tags).filter(isEmoji).filter(tag => {
 			const url = toSingle(tag.icon)?.url;
