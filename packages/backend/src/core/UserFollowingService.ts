@@ -19,7 +19,7 @@ import { FederatedInstanceService } from '@/core/FederatedInstanceService.js';
 import { UserWebhookService } from '@/core/UserWebhookService.js';
 import { NotificationService } from '@/core/NotificationService.js';
 import { DI } from '@/di-symbols.js';
-import type { FollowingsRepository, FollowRequestsRepository, InstancesRepository, MiMeta, UserProfilesRepository, UsersRepository } from '@/models/_.js';
+import type { FollowingsRepository, FollowRequestsRepository, InstancesRepository, MiFollowing, MiMeta, UserProfilesRepository, UsersRepository } from '@/models/_.js';
 import { UserEntityService } from '@/core/entities/UserEntityService.js';
 import { ApRendererService } from '@/core/activitypub/ApRendererService.js';
 import { bindThis } from '@/decorators.js';
@@ -395,11 +395,7 @@ export class UserFollowingService implements OnModuleInit {
 			return;
 		}
 
-		await this.followingsRepository.delete(following.id);
-
-		this.cacheService.userFollowingsCache.refresh(follower.id);
-
-		this.decrementFollowing(following.follower, following.followee);
+		await this.deleteFollowing(following.id, following.follower, following.followee);
 
 		if (!silent && this.userEntityService.isLocalUser(follower)) {
 			// Publish unfollow event
@@ -758,9 +754,19 @@ export class UserFollowingService implements OnModuleInit {
 
 		if (!following || !following.followee || !following.follower) return;
 
-		await this.followingsRepository.delete(following.id);
+		await this.deleteFollowing(following.id, following.follower, following.followee);
+	}
 
-		this.decrementFollowing(following.follower, following.followee);
+	@bindThis
+	private async deleteFollowing(id: MiFollowing['id'], follower: MiUser, followee: MiUser): Promise<void> {
+		await this.followingsRepository.delete(id);
+		try {
+			await this.cacheService.userFollowingsCache.delete(follower.id);
+		} catch (err) {
+			logger.warn(`Failed to invalidate following cache: ${err}`);
+		}
+
+		this.decrementFollowing(follower, followee);
 	}
 
 	/**

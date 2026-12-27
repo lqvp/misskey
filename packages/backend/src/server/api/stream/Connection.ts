@@ -266,8 +266,10 @@ export default class Connection {
 			}
 
 			// 公開範囲がフォロワーで自分がフォロワーでない
-			if (data.body.visibility === 'followers' && (this.user == null || (!Object.hasOwn(this.following, data.body.userId) && data.body.replyUserId !== this.user.id && !(data.body.mentions?.includes(this.user.id) ?? false)))) {
-				return;
+			if (data.body.visibility === 'followers') {
+				if (this.user == null) return;
+				const isRecipient = data.body.replyUserId === this.user.id || data.body.mentions?.includes(this.user.id);
+				if (!isRecipient && !await this.cacheService.hasCurrentFollow(this.user.id, data.body.userId).catch(() => false)) return;
 			}
 		}
 

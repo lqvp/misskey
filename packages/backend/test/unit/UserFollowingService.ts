@@ -197,6 +197,18 @@ describe('Undo / Reject が元の Follow アクティビティの ID を参照�
 	});
 
 	describe('フォロー解除', () => {
+		test('invalidates cached membership after a remote Reject removes an established follow', async () => {
+			followings.findOne.mockResolvedValue({
+				id: 'following1', follower: localUser, followee: remoteUser,
+			} as MiFollowing);
+
+			await service.remoteReject(remoteUser, localUser);
+
+			expect(followings.delete).toHaveBeenCalledWith('following1');
+			expect(cache.userFollowingsCache.delete).toHaveBeenCalledWith(localUser.id);
+			expect(followings.delete).toHaveBeenCalledBefore(cache.userFollowingsCache.delete);
+		});
+
 		test('リモートユーザーのフォローを解除したときの Undo は、送信した Follow の ID を参照する', async () => {
 			followings.findOne.mockResolvedValue({
 				id: 'following1', follower: localUser, followee: remoteUser, requestId: `${LOCAL_URL}/follows/req1`,

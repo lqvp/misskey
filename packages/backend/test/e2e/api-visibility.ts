@@ -150,6 +150,24 @@ describe('API visibility', () => {
 			assert.strictEqual(res.body.text, 'x');
 		});
 
+		test('[show] hides followers-only content immediately after the author removes a follower', async () => {
+			const removedFollower = await signup({ username: 'removedfollower' });
+			const created = await api('following/create', { userId: alice.id }, removedFollower);
+			assert.strictEqual(created.status, 200);
+
+			const before = await show(fol.id, removedFollower);
+			assert.strictEqual(before.status, 200);
+			assert.strictEqual(before.body.text, fol.text);
+
+			const removed = await api('following/invalidate', { userId: removedFollower.id }, alice);
+			assert.strictEqual(removed.status, 200);
+
+			const after = await show(fol.id, removedFollower);
+			assert.strictEqual(after.status, 200);
+			assert.strictEqual(after.body.isHidden, true);
+			assert.strictEqual(after.body.text, null);
+		});
+
 		test('[show] followers-postを非フォロワーが見れない', async () => {
 			const res = await show(fol.id, other);
 			assert.strictEqual(res.body.isHidden, true);

@@ -161,11 +161,6 @@ export class AntennaService implements OnApplicationShutdown {
 			}
 		}
 
-		if (note.visibility === 'followers') {
-			const isFollowing = Object.hasOwn(await this.cacheService.userFollowingsCache.fetch(antenna.userId), note.userId);
-			if (!isFollowing && antenna.userId !== note.userId) return false;
-		}
-
 		if (antenna.src === 'home') {
 			// TODO
 		} else if (antenna.src === 'list') {
@@ -204,6 +199,10 @@ export class AntennaService implements OnApplicationShutdown {
 
 		if (antenna.withFile) {
 			if (note.fileIds && note.fileIds.length === 0) return false;
+		}
+
+		if (note.visibility === 'followers' && antenna.userId !== note.userId) {
+			if (!await this.cacheService.hasCurrentFollow(antenna.userId, note.userId)) return false;
 		}
 
 		// TODO: eval expression

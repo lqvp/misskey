@@ -97,7 +97,7 @@ describe('Connection credential revalidation and profile refresh', () => {
 		vi.useRealTimers();
 	});
 
-	function createConnection(request: ConnectionRequest) {
+	function createConnection(request: ConnectionRequest, hasCurrentFollow = vi.fn(async () => false)) {
 		const cache = <T>(value: T) => ({ fetch: vi.fn(async () => value) });
 		const userProfileCache = cache({ mutedInstances: [] });
 		const connection = new Connection(
@@ -106,7 +106,8 @@ describe('Connection credential revalidation and profile refresh', () => {
 			mock<RoleService>(),
 			{
 				userProfileCache,
-				userFollowingsCache: cache({}),
+				userFollowingsCache: cache({ author: { withReplies: false } }),
+				hasCurrentFollow,
 				userMutingsCache: cache(new Set()),
 				userBlockedCache: cache(new Set()),
 				renoteMutingsCache: cache(new Set()),
@@ -128,6 +129,29 @@ describe('Connection credential revalidation and profile refresh', () => {
 		await connection.listen(new EventEmitter(), ws);
 		return ws;
 	}
+
+	test('stops sending followers-only note updates after the follow ends', async () => {
+		const hasCurrentFollow = vi.fn(async () => true);
+		const { connection, ws } = createConnection({ user: mock<MiUser>({ id: 'alice' }), token: null }, hasCurrentFollow);
+		const subscriber = new EventEmitter();
+		await connection.init();
+		await connection.listen(subscriber, ws);
+
+		const onMessage = ws.on.mock.calls.find(([event]) => event === 'message')![1];
+		await onMessage(Buffer.from(JSON.stringify({ type: 'subNote', body: { id: 'note' } })));
+
+		const onUpdate = subscriber.listeners('noteStream:note')[0];
+		const update = {
+			type: 'updated',
+			body: { id: 'note', userId: 'author', visibility: 'followers', visibleUserIds: [], body: { cw: null, text: 'Updated note text' } },
+		};
+		await onUpdate(update);
+		expect(ws.send).toHaveBeenCalledOnce();
+
+		hasCurrentFollow.mockResolvedValue(false);
+		await onUpdate(update);
+		expect(ws.send).toHaveBeenCalledOnce();
+	});
 
 	test('starts periodic profile refreshes on listen and stops them on dispose', async () => {
 		const { connection, ws, userProfileCache } = createConnection({ user: mock<MiUser>({ id: 'alice' }), token: null });

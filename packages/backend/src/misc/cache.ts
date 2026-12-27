@@ -66,8 +66,13 @@ export class RedisKVCache<T> {
 
 	@bindThis
 	public async delete(key: string): Promise<void> {
-		this.memoryCache.delete(key);
+		this.deleteLocal(key);
 		await this.redisClient.del(`kvcache:${this.name}:${key}`);
+	}
+
+	@bindThis
+	public deleteLocal(key: string): void {
+		this.memoryCache.delete(key);
 	}
 
 	/**

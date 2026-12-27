@@ -11,7 +11,7 @@ import type { Packed } from '@/misc/json-schema.js';
 import { awaitAll } from '@/misc/prelude/await-all.js';
 import type { MiUser } from '@/models/User.js';
 import type { MiNote } from '@/models/Note.js';
-import type { UsersRepository, NotesRepository, FollowingsRepository, PollsRepository, PollVotesRepository, NoteReactionsRepository, ChannelsRepository, MiMeta } from '@/models/_.js';
+import type { UsersRepository, NotesRepository, PollsRepository, PollVotesRepository, NoteReactionsRepository, ChannelsRepository, MiMeta } from '@/models/_.js';
 import { bindThis } from '@/decorators.js';
 import { DebounceLoader } from '@/misc/loader.js';
 import { IdService } from '@/core/IdService.js';
@@ -88,9 +88,6 @@ export class NoteEntityService implements OnModuleInit {
 
 		@Inject(DI.notesRepository)
 		private notesRepository: NotesRepository,
-
-		@Inject(DI.followingsRepository)
-		private followingsRepository: FollowingsRepository,
 
 		@Inject(DI.pollsRepository)
 		private pollsRepository: PollsRepository,
@@ -178,10 +175,7 @@ export class NoteEntityService implements OnModuleInit {
 				return false;
 			} else {
 				// フォロワーかどうか
-				const followings = await this.cacheService.userFollowingsCache.fetch(meId);
-				if (!Object.hasOwn(followings, packedNote.userId)) {
-					return true;
-				}
+				return !(await this.cacheService.hasCurrentFollow(meId, packedNote.userId));
 			}
 		}
 
@@ -340,13 +334,7 @@ export class NoteEntityService implements OnModuleInit {
 			} else {
 				// フォロワーかどうか
 				const [following, user] = await Promise.all([
-					this.followingsRepository.count({
-						where: {
-							followeeId: note.userId,
-							followerId: meId,
-						},
-						take: 1,
-					}),
+					this.cacheService.hasCurrentFollow(meId, note.userId),
 					this.usersRepository.findOneByOrFail({ id: meId }),
 				]);
 
@@ -357,7 +345,7 @@ export class NoteEntityService implements OnModuleInit {
 				in which case we can never know the following. Instead we have
 				to assume that the users are following each other.
 				*/
-				return following > 0 || (note.userHost != null && user.host != null);
+				return following || (note.userHost != null && user.host != null);
 			}
 		}
 
