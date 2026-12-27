@@ -38,8 +38,36 @@ export class MainChannel extends Channel {
 
 	@bindThis
 	private async onData(data: EventTypesToEventPayload<MainEventTypes>) {
+		const token = this.connection.token;
 		switch (data.type) {
+			case 'newChatMessage':
+				if (token && !token.permission.includes('read:chat')) return;
+				break;
+			case 'driveFileCreated':
+			case 'urlUploadFinished':
+				if (token && !token.permission.includes('read:drive')) return;
+				break;
+			case 'unreadNotification':
+			case 'readAllNotifications':
+			case 'notificationFlushed':
+				if (token && !token.permission.includes('read:notifications')) return;
+				break;
+			case 'signin':
+			case 'registryUpdated':
+				if (token) return;
+				break;
+			case 'meUpdated': {
+				if (!token) break;
+				// Match the delegated response from i without changing the shared event.
+				const body = { ...data.body };
+				delete body.email;
+				delete body.emailVerified;
+				delete body.securityKeysList;
+				this.send(data.type, body);
+				return;
+			}
 			case 'notification': {
+				if (token && !token.permission.includes('read:notifications')) return;
 				// Ignore notifications from instances the user has muted
 				if (isUserFromMutedInstance(data.body, this.userMutedInstances)) return;
 				if (data.body.userId && this.userIdsWhoMeMuting.has(data.body.userId)) return;

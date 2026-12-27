@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi 
 import { mock } from 'vitest-mock-extended';
 import { WebSocket } from 'ws';
 import { RoleService } from '@/core/RoleService.js';
+import { NoteEntityService } from '@/core/entities/NoteEntityService.js';
 import { DI } from '@/di-symbols.js';
 import type { JsonObject } from '@/misc/json-value.js';
 import type { MiAccessToken, MiMeta, MiRole, MiUser } from '@/models/_.js';
@@ -28,7 +29,13 @@ describe('Connection.connectChannel', () => {
 
 	beforeAll(async () => {
 		app = await Test.createTestingModule({
-			providers: [Connection, RoleService, HashtagChannel, { provide: DI.meta, useValue: { rootUserId: 'root' } }],
+			providers: [
+				Connection,
+				RoleService,
+				HashtagChannel,
+				{ provide: NoteEntityService, useValue: mock<NoteEntityService>() },
+				{ provide: DI.meta, useValue: { rootUserId: 'root' } },
+			],
 		}).useMocker(() => mock()).compile();
 	});
 
@@ -36,7 +43,11 @@ describe('Connection.connectChannel', () => {
 		await app.close();
 	});
 
-	async function connect(channel: string, userId: string | null, { permission, params }: { permission?: string[], params?: JsonObject } = {}) {
+	async function connect(channel: string, userId: string | null, { permission, params, events }: {
+		permission?: string[],
+		params?: JsonObject,
+		events?: { type: string, body: JsonObject | null }[],
+	} = {}) {
 		const context = ContextIdFactory.create();
 		app.registerRequestByContextId<ConnectionRequest>({
 			user: userId == null ? null : mock<MiUser>({ id: userId }),
@@ -44,9 +55,13 @@ describe('Connection.connectChannel', () => {
 		}, context);
 		const connection = await app.resolve(Connection, context);
 		const ws = mock<WebSocket>({ readyState: WebSocket.OPEN, bufferedAmount: 0 });
-		await connection.listen(new EventEmitter(), ws);
+		const subscriber = new EventEmitter();
+		await connection.listen(subscriber, ws);
 		try {
 			await connection.connectChannel('a', params, channel, true);
+			for (const event of events ?? []) {
+				subscriber.emit(`${channel}Stream:${userId}`, event);
+			}
 			return ws.send.mock.calls.map(([data]) => JSON.parse(data.toString()));
 		} finally {
 			connection.dispose();
@@ -80,6 +95,57 @@ describe('Connection.connectChannel', () => {
 
 	test('allows anonymous access to public channels', async () => {
 		expect(await connect('hashtag', null, { params: { q: [['test']] } })).toEqual([connected]);
+	});
+
+	const delivered = (type: string, body: JsonObject | null) => ({
+		type: 'channel',
+		body: { id: 'a', type, body },
+	});
+
+	test.each([
+		{ type: 'newChatMessage', kind: 'read:chat', body: { text: 'hello' } },
+		{ type: 'driveFileCreated', kind: 'read:drive', body: { id: 'file' } },
+		{ type: 'urlUploadFinished', kind: 'read:drive', body: { file: { id: 'file' } } },
+		{ type: 'notification', kind: 'read:notifications', body: { type: 'test' } },
+		{ type: 'unreadNotification', kind: 'read:notifications', body: { type: 'test' } },
+		{ type: 'readAllNotifications', kind: 'read:notifications', body: null },
+		{ type: 'notificationFlushed', kind: 'read:notifications', body: null },
+	])('requires $kind for the main $type event', async ({ type, kind, body }) => {
+		const events = [{ type, body }];
+		expect(await connect('main', 'member', { permission: ['read:account'], events })).toEqual([connected]);
+		expect(await connect('main', 'member', { permission: ['read:account', kind], events })).toEqual([connected, delivered(type, body)]);
+		expect(await connect('main', 'member', { events })).toEqual([connected, delivered(type, body)]);
+	});
+
+	test('keeps native account data out of delegated main events', async () => {
+		const account = { id: 'member', username: 'member' };
+		const secrets = { email: 'member@example.test', emailVerified: true, securityKeysList: [{ id: 'key' }] };
+		const signin = { ip: '192.0.2.1', headers: { 'user-agent': 'test' } };
+		const registry = { key: 'test', value: 'setting' };
+		const events = [
+			{ type: 'signin', body: signin },
+			{ type: 'registryUpdated', body: registry },
+			{ type: 'meUpdated', body: { ...account, ...secrets } },
+		];
+		expect(await connect('main', 'member', { permission: ['read:account', 'read:chat', 'read:drive', 'read:notifications'], events }))
+			.toEqual([connected, delivered('meUpdated', account)]);
+		expect(await connect('main', 'member', { events })).toEqual([
+			connected,
+			delivered('signin', signin),
+			delivered('registryUpdated', registry),
+			delivered('meUpdated', { ...account, ...secrets }),
+		]);
+	});
+
+	test('requires read:drive for the Drive channel', async () => {
+		const events = [
+			{ type: 'fileCreated', body: { id: 'file' } },
+			{ type: 'folderUpdated', body: { id: 'folder' } },
+		];
+		const expected = [connected, ...events.map(({ type, body }) => delivered(type, body))];
+		expect(await connect('drive', 'member', { permission: ['read:account'], events })).toEqual([]);
+		expect(await connect('drive', 'member', { permission: ['read:drive'], events })).toEqual(expected);
+		expect(await connect('drive', 'member', { events })).toEqual(expected);
 	});
 });
 
