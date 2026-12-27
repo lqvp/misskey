@@ -46,12 +46,9 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		private queryService: QueryService,
 	) {
 		super(meta, paramDef, async (ps, me) => {
-			const query = this.queryService.makePaginationQuery(this.galleryPostsRepository.createQueryBuilder('post'), ps.sinceId, ps.untilId, ps.sinceDate, ps.untilDate)
-				.innerJoinAndSelect('post.user', 'user');
+			const query = this.queryService.makePaginationQuery(this.galleryPostsRepository.createQueryBuilder('post'), ps.sinceId, ps.untilId, ps.sinceDate, ps.untilDate);
 
-			const posts = await query.limit(ps.limit).getMany();
-
-			return await this.galleryPostEntityService.packMany(posts, me);
+			return await this.galleryPostEntityService.packQuery(query.limit(ps.limit), me);
 		});
 	}
 }

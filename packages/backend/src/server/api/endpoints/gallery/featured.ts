@@ -57,22 +57,19 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				this.galleryPostsRankingCacheLastFetchedAt = Date.now();
 			}
 
-			postIds.sort((a, b) => a > b ? -1 : 1);
 			if (ps.untilId) {
 				postIds = postIds.filter(id => id < ps.untilId!);
 			}
-			postIds = postIds.slice(0, ps.limit);
 
 			if (postIds.length === 0) {
 				return [];
 			}
 
 			const query = this.galleryPostsRepository.createQueryBuilder('post')
-				.where('post.id IN (:...postIds)', { postIds: postIds });
+				.where('post.id IN (:...postIds)', { postIds: postIds })
+				.orderBy('post.id', 'DESC');
 
-			const posts = await query.getMany();
-
-			return await this.galleryPostEntityService.packMany(posts, me);
+			return await this.galleryPostEntityService.packQuery(query.limit(ps.limit), me);
 		});
 	}
 }
