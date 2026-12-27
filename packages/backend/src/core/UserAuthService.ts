@@ -28,9 +28,13 @@ export class UserAuthService {
 	@bindThis
 	public async twoFactorAuthenticate(profile: MiUserProfile, token: string): Promise<void> {
 		if (profile.twoFactorBackupSecret?.includes(token)) {
-			await this.userProfilesRepository.update({ userId: profile.userId }, {
-				twoFactorBackupSecret: profile.twoFactorBackupSecret.filter((secret) => secret !== token),
-			});
+			const result = await this.userProfilesRepository.createQueryBuilder().update()
+				.set({ twoFactorBackupSecret: () => 'array_remove("twoFactorBackupSecret", :token)' })
+				.where('"userId" = :userId AND :token = ANY("twoFactorBackupSecret")', { userId: profile.userId, token })
+				.execute();
+			if (result.affected !== 1) {
+				throw new Error('authentication failed');
+			}
 		} else {
 			if (!await this.validateOtp(profile.userId, profile.twoFactorSecret!, token)) {
 				throw new Error('authentication failed');
