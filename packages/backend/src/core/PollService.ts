@@ -4,6 +4,7 @@
  */
 
 import { Inject, Injectable } from '@nestjs/common';
+import { In } from 'typeorm';
 import { DI } from '@/di-symbols.js';
 import type { NotesRepository, UsersRepository, PollsRepository, PollVotesRepository, MiUser } from '@/models/_.js';
 import type { MiNote } from '@/models/Note.js';
@@ -99,10 +100,31 @@ export class PollService {
 		const user = await this.usersRepository.findOneBy({ id: note.userId });
 		if (user == null) throw new Error('note not found');
 
-		if (this.userEntityService.isLocalUser(user)) {
-			const content = this.apRendererService.addContext(this.apRendererService.renderUpdate(await this.apRendererService.renderNote(note, false), user));
-			this.apDeliverManagerService.deliverToFollowers(user, content);
-			this.relayService.deliverToRelays(user, content);
+		if (!this.userEntityService.isLocalUser(user)) return;
+
+		const recipients = note.visibility === 'specified' && note.visibleUserIds.length > 0
+			? (await this.usersRepository.findBy({ id: In(note.visibleUserIds) })).filter(recipient => this.userEntityService.isRemoteUser(recipient))
+			: [];
+		if (note.visibility === 'specified' && recipients.length === 0) return;
+
+		const object = await this.apRendererService.renderNote(note, false);
+		if (note.visibility === 'specified') {
+			// Mentions can include users outside the specified audience.
+			object.to = recipients.map(recipient => recipient.uri);
+		}
+		const content = this.apRendererService.addContext({
+			...this.apRendererService.renderUpdate(object, user),
+			to: object.to,
+			cc: object.cc,
+		});
+
+		if (note.visibility === 'specified') {
+			await this.apDeliverManagerService.deliverToUsers(user, content, recipients);
+		} else {
+			await Promise.all([
+				this.apDeliverManagerService.deliverToFollowers(user, content),
+				note.visibility === 'public' ? this.relayService.deliverToRelays(user, content) : undefined,
+			]);
 		}
 	}
 }
