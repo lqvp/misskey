@@ -376,7 +376,7 @@ export class ReversiService implements OnApplicationShutdown, OnModuleInit {
 		}
 		//#endregion
 
-		this.redisClient.setex(`reversi:game:turnTimer:${game.id}:1`, updatedGame.timeLimitForEachTurn, '');
+		this.redisClient.setex(`reversi:game:turnTimer:${game.id}:${engine.turn ? '1' : '0'}`, updatedGame.timeLimitForEachTurn, '');
 
 		this.globalEventService.publishReversiGameStream(game.id, 'started', {
 			game: await this.reversiGameEntityService.packDetail(updatedGame),
@@ -549,10 +549,17 @@ export class ReversiService implements OnApplicationShutdown, OnModuleInit {
 	}
 
 	@bindThis
-	public async checkTimeout(gameId: MiReversiGame['id']) {
+	public async checkTimeout(gameId: MiReversiGame['id'], user: MiUser) {
 		const game = await this.get(gameId);
 		if (game == null) throw new Error('game not found');
-		if (game.isEnded) return;
+		if (!game.isStarted || game.isEnded || game.startedAt == null) return;
+		if (game.user1Id !== user.id && game.user2Id !== user.id) return;
+		if (game.timeLimitForEachTurn <= 0) return;
+
+		// A missing Redis key alone does not prove the current turn has expired.
+		const logs = Reversi.Serializer.deserializeLogs(game.logs);
+		const turnStartedAt = logs.at(-1)?.time ?? game.startedAt.getTime();
+		if (Date.now() < turnStartedAt + game.timeLimitForEachTurn * 1000) return;
 
 		const engine = Reversi.Serializer.restoreGame({
 			map: game.map,

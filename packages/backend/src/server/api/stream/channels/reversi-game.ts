@@ -98,7 +98,7 @@ export class ReversiGameChannel extends Channel {
 	private async claimTimeIsUp() {
 		if (this.user == null) return;
 
-		this.reversiService.checkTimeout(this.gameId!);
+		this.reversiService.checkTimeout(this.gameId!, this.user);
 	}
 
 	@bindThis
