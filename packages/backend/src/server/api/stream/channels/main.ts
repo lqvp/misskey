@@ -12,6 +12,34 @@ import type { MainEventTypes, EventTypesToEventPayload } from '@/core/GlobalEven
 import Channel, { type ChannelRequest } from '../channel.js';
 import { REQUEST } from '@nestjs/core';
 
+// Each new event must declare its app access policy: null uses read:account,
+// false reserves the event for native sessions, and a string requires that scope.
+const appEventPermissions = {
+	notification: 'read:notifications',
+	mention: null,
+	reply: null,
+	renote: null,
+	follow: null,
+	followed: null,
+	unfollow: null,
+	meUpdated: null,
+	pageEvent: null,
+	urlUploadFinished: 'read:drive',
+	readAllNotifications: null,
+	notificationFlushed: null,
+	unreadNotification: 'read:notifications',
+	unreadAntenna: null,
+	newChatMessage: 'read:chat',
+	readAllAnnouncements: null,
+	myTokenRegenerated: null,
+	signin: false,
+	registryUpdated: false,
+	driveFileCreated: 'read:drive',
+	readAntenna: null,
+	receiveFollowRequest: null,
+	announcementCreated: null,
+} satisfies Record<keyof MainEventTypes, string | null | false>;
+
 @Injectable({ scope: Scope.TRANSIENT })
 export class MainChannel extends Channel {
 	public readonly chName = 'main';
@@ -38,6 +66,12 @@ export class MainChannel extends Channel {
 
 	@bindThis
 	private async onData(data: EventTypesToEventPayload<MainEventTypes>) {
+		const token = this.connection.token;
+		if (token) {
+			const permission = appEventPermissions[data.type];
+			if (permission !== null && (typeof permission !== 'string' || !token.permission.includes(permission))) return;
+		}
+
 		switch (data.type) {
 			case 'notification': {
 				// Ignore notifications from instances the user has muted
