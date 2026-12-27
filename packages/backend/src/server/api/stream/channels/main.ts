@@ -38,8 +38,29 @@ export class MainChannel extends Channel {
 
 	@bindThis
 	private async onData(data: EventTypesToEventPayload<MainEventTypes>) {
+		const token = this.connection.token;
 		switch (data.type) {
+			case 'unreadNotification': {
+				if (token && !token.permission.includes('read:notifications')) return;
+				break;
+			}
+			case 'registryUpdated': {
+				// Only native registry writes publish this event.
+				if (token) return;
+				break;
+			}
+			case 'meUpdated': {
+				if (token) {
+					// Match the fields omitted by UserEntityService.pack without includeSecrets.
+					const { email, emailVerified, securityKeysList, ...account } = data.body;
+					this.send(data.type, account);
+					return;
+				}
+				break;
+			}
 			case 'notification': {
+				if (token && !token.permission.includes('read:notifications')) return;
+
 				// Ignore notifications from instances the user has muted
 				if (isUserFromMutedInstance(data.body, this.userMutedInstances)) return;
 				if (data.body.userId && this.userIdsWhoMeMuting.has(data.body.userId)) return;
