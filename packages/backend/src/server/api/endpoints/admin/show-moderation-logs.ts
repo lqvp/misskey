@@ -9,6 +9,7 @@ import type { ModerationLogsRepository } from '@/models/_.js';
 import { QueryService } from '@/core/QueryService.js';
 import { DI } from '@/di-symbols.js';
 import { ModerationLogEntityService } from '@/core/entities/ModerationLogEntityService.js';
+import { moderationLogSearchInfoSql } from '@/misc/moderation-log-info.js';
 import { sqlLikeEscape } from '@/misc/sql-like-escape.js';
 
 export const meta = {
@@ -95,7 +96,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 			if (ps.search != null) {
 				const escapedSearch = sqlLikeEscape(ps.search);
-				query.andWhere('log.info::text ILIKE :search', { search: `%${escapedSearch}%` });
+				query.andWhere(`(${moderationLogSearchInfoSql})::text ILIKE :search`, { search: `%${escapedSearch}%` });
 			}
 
 			const logs = await query.limit(ps.limit).getMany();

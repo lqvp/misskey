@@ -9,6 +9,7 @@ import type { ModerationLogsRepository } from '@/models/_.js';
 import { awaitAll } from '@/misc/prelude/await-all.js';
 import type { } from '@/models/Blocking.js';
 import { MiModerationLog } from '@/models/ModerationLog.js';
+import { sanitizeModerationLogInfo } from '@/misc/moderation-log-info.js';
 import { bindThis } from '@/decorators.js';
 import { IdService } from '@/core/IdService.js';
 import type { Packed } from '@/misc/json-schema.js';
@@ -38,7 +39,7 @@ export class ModerationLogEntityService {
 			id: log.id,
 			createdAt: this.idService.parse(log.id).date.toISOString(),
 			type: log.type,
-			info: log.info,
+			info: sanitizeModerationLogInfo(log.type, log.info),
 			userId: log.userId,
 			user: hint?.packedUser ?? this.userEntityService.pack(log.user ?? log.userId, null, {
 				schema: 'UserDetailedNotMe',

@@ -12,7 +12,7 @@ import { describe, beforeAll, afterAll, test, expect, vi } from 'vitest';
 import { Blob, FormData } from 'node-fetch';
 import { api, castAsError, initTestDb, post, relativeFetch, role, signup, simpleGet, uploadFile } from '../utils.js';
 import type * as misskey from 'misskey-js';
-import { MiUser } from '@/models/_.js';
+import { MiModerationLog, MiUser } from '@/models/_.js';
 
 const waitForPushToTlOptions = { timeout: 3000, interval: 25 };
 
@@ -29,6 +29,44 @@ describe('Endpoints', () => {
 		dave = await signup({ username: 'dave' });
 		await api('admin/update-meta', { federation: 'all' }, alice as misskey.entities.SignupResponse);
 	}, 1000 * 60 * 2);
+
+	describe('admin/show-moderation-logs', () => {
+		test('does not return or search discarded fields in legacy webhook logs', async () => {
+			const connection = await initTestDb(true);
+			const logs = connection.getRepository(MiModerationLog);
+			const safeName = 'moderation-log-webhook-fixture';
+			const secret = 'discarded-webhook-test-value';
+			const id = alice.id;
+			try {
+				await logs.insert({
+					id,
+					userId: alice.id,
+					type: 'createSystemWebhook',
+					info: {
+						systemWebhookId: 'fixture',
+						webhook: { name: safeName, secret, url: 'https://example.invalid/private', isActive: true },
+					},
+				});
+
+				const safeMatch = await api('admin/show-moderation-logs', { search: safeName }, alice);
+				expect(safeMatch.status).toBe(200);
+				expect(safeMatch.body).toEqual([expect.objectContaining({
+					id,
+					info: { systemWebhookId: 'fixture', webhook: { name: safeName, isActive: true } },
+				})]);
+
+				const discardedMatch = await api('admin/show-moderation-logs', { search: secret }, alice);
+				expect(discardedMatch.status).toBe(200);
+				expect(discardedMatch.body).toEqual([]);
+			} finally {
+				try {
+					await logs.delete(id);
+				} finally {
+					await connection.destroy();
+				}
+			}
+		});
+	});
 
 	describe('signup', () => {
 		test('不正なユーザー名でアカウントが作成できない', async () => {
