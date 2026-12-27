@@ -21,6 +21,7 @@ import type { ChannelMutingService } from '@/core/ChannelMutingService.js';
 import type { NotificationService } from '@/core/NotificationService.js';
 import type { ModuleRef } from '@nestjs/core';
 import { HashtagChannel } from '@/server/api/stream/channels/hashtag.js';
+import { MainChannel } from '@/server/api/stream/channels/main.js';
 
 describe('Connection.connectChannel', () => {
 	const connected = { type: 'connected', body: { id: 'a' } };
@@ -28,7 +29,7 @@ describe('Connection.connectChannel', () => {
 
 	beforeAll(async () => {
 		app = await Test.createTestingModule({
-			providers: [Connection, RoleService, HashtagChannel, { provide: DI.meta, useValue: { rootUserId: 'root' } }],
+			providers: [Connection, RoleService, HashtagChannel, MainChannel, { provide: DI.meta, useValue: { rootUserId: 'root' } }],
 		}).useMocker(() => mock()).compile();
 	});
 
@@ -36,7 +37,7 @@ describe('Connection.connectChannel', () => {
 		await app.close();
 	});
 
-	async function connect(channel: string, userId: string | null, { permission, params }: { permission?: string[], params?: JsonObject } = {}) {
+	async function connect(channel: string, userId: string | null, { permission, params }: { permission?: string[], params?: JsonObject } = {}, onConnect?: (subscriber: EventEmitter) => void) {
 		const context = ContextIdFactory.create();
 		app.registerRequestByContextId<ConnectionRequest>({
 			user: userId == null ? null : mock<MiUser>({ id: userId }),
@@ -44,9 +45,11 @@ describe('Connection.connectChannel', () => {
 		}, context);
 		const connection = await app.resolve(Connection, context);
 		const ws = mock<WebSocket>({ readyState: WebSocket.OPEN, bufferedAmount: 0 });
-		await connection.listen(new EventEmitter(), ws);
+		const subscriber = new EventEmitter();
+		await connection.listen(subscriber, ws);
 		try {
 			await connection.connectChannel('a', params, channel, true);
+			onConnect?.(subscriber);
 			return ws.send.mock.calls.map(([data]) => JSON.parse(data.toString()));
 		} finally {
 			connection.dispose();
@@ -76,6 +79,25 @@ describe('Connection.connectChannel', () => {
 				expect(await connect(channel, user, { permission: ['read:account'] })).toEqual([]);
 			}
 		});
+	});
+
+	test.each([
+		{ name: 'native session', permission: undefined, receivesRegistryUpdate: true },
+		{ name: 'application session', permission: ['read:account'], receivesRegistryUpdate: false },
+	])('filters native registry updates on the main channel for a $name', async ({ permission, receivesRegistryUpdate }) => {
+		const registryUpdated = { type: 'registryUpdated', body: { scope: ['client'], key: 'memo', value: 'sample text' } };
+		const ordinaryEvent = { type: 'urlUploadFinished', body: { marker: 'sample marker' } };
+
+		const messages = await connect('main', 'member', { permission }, subscriber => {
+			subscriber.emit('mainStream:member', registryUpdated);
+			subscriber.emit('mainStream:member', ordinaryEvent);
+		});
+
+		expect(messages).toEqual([
+			connected,
+			...(receivesRegistryUpdate ? [{ type: 'channel', body: { id: 'a', ...registryUpdated } }] : []),
+			{ type: 'channel', body: { id: 'a', ...ordinaryEvent } },
+		]);
 	});
 
 	test('allows anonymous access to public channels', async () => {
