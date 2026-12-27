@@ -197,6 +197,38 @@ describe('ActivityPub', () => {
 		});
 	});
 
+	describe('Note authority validation', () => {
+		const uri = 'https://xn--bcher-kva.test:8443/notes/1';
+
+		test('accepts a normalized author hostname on the same non-default port', () => {
+			const note: IObject = { type: 'Note', id: uri, attributedTo: 'https://bücher.test:8443/users/1' };
+
+			assert.strictEqual(noteService.validateNote(note, uri), null);
+		});
+
+		test.each([
+			['different hostname', 'https://other.test:8443/users/1'],
+			['different port', 'https://xn--bcher-kva.test:9443/users/1'],
+		])('rejects an author on a %s', (_case, attributedTo) => {
+			const note: IObject = { type: 'Note', id: uri, attributedTo };
+
+			assert.match(noteService.validateNote(note, uri)?.message ?? '', /attributedTo has different host/);
+		});
+
+		test('rejects a note ID on a different port', () => {
+			const note: IObject = { type: 'Note', id: 'https://xn--bcher-kva.test:9443/notes/1' };
+
+			assert.match(noteService.validateNote(note, uri)?.message ?? '', /id has different host/);
+		});
+
+		test('rejects a note URI with no host', () => {
+			const hostlessUri = 'urn:example:note';
+			const note: IObject = { type: 'Note', id: hostlessUri };
+
+			assert.match(noteService.validateNote(note, hostlessUri)?.message ?? '', /URI has no host/);
+		});
+	});
+
 	describe('Name field', () => {
 		test('Truncate long name', async () => {
 			const actor = {
