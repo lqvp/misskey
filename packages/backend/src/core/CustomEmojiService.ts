@@ -19,7 +19,7 @@ import type { EmojisRepository, MiRole, MiUser } from '@/models/_.js';
 import type { MiEmoji } from '@/models/Emoji.js';
 import type { Serialized } from '@/types.js';
 
-const parseEmojiStrRegexp = /^([-\w]+)(?:@([\w.-]+))?$/;
+const parseEmojiStrRegexp = /^([-\w]+)(?:@((?:[\w.-]+|\[[\da-f:.]+\])(?::\d+)?))?$/i;
 
 export const fetchEmojisHostTypes = [
 	'local',
@@ -346,14 +346,12 @@ export class CustomEmojiService implements OnApplicationShutdown {
 	@bindThis
 	private normalizeHost(src: string | undefined, noteUserHost: string | null): string | null {
 		// クエリに使うホスト
-		let host = src === '.' ? null	// .はローカルホスト (ここがマッチするのはリアクションのみ)
+		const host = src === '.' ? null	// .はローカルホスト (ここがマッチするのはリアクションのみ)
 			: src === undefined ? noteUserHost	// ノートなどでホスト省略表記の場合はローカルホスト (ここがリアクションにマッチすることはない)
 			: this.utilityService.isSelfHost(src) ? null	// 自ホスト指定
 			: (src || noteUserHost);	// 指定されたホスト || ノートなどの所有者のホスト (こっちがリアクションにマッチすることはない)
 
-		host = this.utilityService.toPunyNullable(host);
-
-		return host;
+		return this.utilityService.toPunyNullable(host);
 	}
 
 	@bindThis
@@ -364,7 +362,8 @@ export class CustomEmojiService implements OnApplicationShutdown {
 		const name = match[1];
 
 		// ホスト正規化
-		const host = this.utilityService.toPunyNullable(this.normalizeHost(match[2], noteUserHost));
+		const host = this.normalizeHost(match[2], noteUserHost);
+		if (host === '') return { name: null, host: null };
 
 		return { name, host };
 	}
@@ -420,7 +419,7 @@ export class CustomEmojiService implements OnApplicationShutdown {
 		const emojisQuery: any[] = [];
 		const hosts = new Set(notCachedEmojis.map(e => e.host));
 		for (const host of hosts) {
-			if (host == null) continue;
+			if (!host) continue;
 			emojisQuery.push({
 				name: In(notCachedEmojis.filter(e => e.host === host).map(e => e.name)),
 				host: host,

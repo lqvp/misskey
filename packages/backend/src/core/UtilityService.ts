@@ -32,12 +32,13 @@ export class UtilityService {
 	@bindThis
 	public isSelfHost(host: string | null): boolean {
 		if (host == null) return true;
-		return this.toPuny(this.config.host) === this.toPuny(host);
+		const authority = this.toPuny(host);
+		return authority !== '' && this.toPuny(this.config.host) === authority;
 	}
 
 	@bindThis
 	public isUriLocal(uri: string): boolean {
-		return this.punyHost(uri) === this.toPuny(this.config.host);
+		return this.isSelfHost(new URL(uri).host);
 	}
 
 	// メールアドレスのバリデーションを行う
@@ -51,7 +52,9 @@ export class UtilityService {
 	@bindThis
 	public isBlockedHost(blockedHosts: string[], host: string | null): boolean {
 		if (host == null) return false;
-		return blockedHosts.some(x => `.${host.toLowerCase()}`.endsWith(`.${x}`));
+		const authority = host.toLowerCase();
+		const hostname = authority.replace(/:\d+$/, '');
+		return blockedHosts.some(x => `.${authority}`.endsWith(`.${x}`) || `.${hostname}`.endsWith(`.${x}`));
 	}
 
 	@bindThis
@@ -108,30 +111,36 @@ export class UtilityService {
 
 	@bindThis
 	public extractDbHost(uri: string): string {
-		const url = new URL(uri);
-		return this.toPuny(url.host);
+		const host = this.toPuny(new URL(uri).host);
+		if (host === '') throw new TypeError('URL has no valid host');
+		return host;
 	}
 
 	@bindThis
 	public toPuny(host: string): string {
-		return domainToASCII(host.toLowerCase());
+		// Stored hosts are authorities. IDNA conversion only accepts the hostname.
+		const match = /^(\[[\da-f:.]+\]|[^:/\\?#@\s]+)(?::(\d+))?$/i.exec(host);
+		if (!match) return '';
+		const hostname = domainToASCII(match[1].toLowerCase());
+		const port = match[2];
+		if (hostname === '' || (port != null && Number(port) > 65535)) return '';
+		return port == null ? hostname : `${hostname}:${Number(port)}`;
 	}
 
 	@bindThis
 	public toPunyNullable(host: string | null | undefined): string | null {
 		if (host == null) return null;
-		return domainToASCII(host.toLowerCase());
+		return this.toPuny(host);
 	}
 
 	@bindThis
 	public punyHost(url: string): string {
-		const urlObj = new URL(url);
-		const host = `${this.toPuny(urlObj.hostname)}${urlObj.port.length > 0 ? ':' + urlObj.port : ''}`;
-		return host;
+		return this.extractDbHost(url);
 	}
 
 	@bindThis
 	public isFederationAllowedHost(host: string): boolean {
+		if (host === '') return false;
 		if (this.isSelfHost(host)) return true;
 		if (this.meta.federation === 'none') return false;
 		if (this.meta.federation === 'specified' && !this.meta.federationHosts.some(x => `.${host.toLowerCase()}`.endsWith(`.${x}`))) return false;

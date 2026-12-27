@@ -73,15 +73,14 @@ export class InboxProcessorService implements OnApplicationShutdown {
 			this.logger.debug(JSON.stringify(info, null, 2));
 		}
 
-		const host = this.utilityService.toPuny(new URL(signature.keyId).hostname);
-
-		if (!this.utilityService.isFederationAllowedHost(host)) {
-			return `Blocked request: ${host}`;
-		}
-
 		const keyIdLower = signature.keyId.toLowerCase();
 		if (keyIdLower.startsWith('acct:')) {
 			return `Old keyId is no longer supported. ${keyIdLower}`;
+		}
+
+		const host = this.utilityService.extractDbHost(signature.keyId);
+		if (!this.utilityService.isFederationAllowedHost(host)) {
+			return `Blocked request: ${host}`;
 		}
 
 		{

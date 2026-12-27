@@ -65,7 +65,7 @@ type DecodedReaction = {
 };
 
 const isCustomEmojiRegexp = /^:([\w+-]+)(?:@\.)?:$/;
-const decodeCustomEmojiRegexp = /^:([\w+-]+)(?:@([\w.-]+))?:$/;
+const decodeCustomEmojiRegexp = /^:([\w+-]+)(?:@((?:[\w.-]+|\[[\da-f:.]+\])(?::\d+)?))?:$/i;
 
 @Injectable()
 export class ReactionService {
@@ -134,7 +134,7 @@ export class ReactionService {
 				const name = custom[1];
 				const emoji = reacterHost == null
 					? (await this.customEmojiService.localEmojisCache.fetch()).get(name)
-					: await this.emojisRepository.findOneBy({
+				: reacterHost === '' ? undefined : await this.emojisRepository.findOneBy({
 						host: reacterHost,
 						name,
 					});
