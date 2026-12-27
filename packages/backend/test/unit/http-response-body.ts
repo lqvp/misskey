@@ -123,6 +123,12 @@ describe('HTTP response body lifecycle', () => {
 		await expectDiscarded(path);
 	});
 
+	test('HTTPS-only ActivityPub GETs reject HTTP before connecting', async () => {
+		await expect(service.getActivityJson(url, undefined, undefined, true)).rejects.toMatchObject({ statusCode: 400 });
+		await expect(createApService().signedGet(url, { id: 'sender' }, undefined, { requireHttps: true })).rejects.toMatchObject({ statusCode: 400 });
+		expect(connections).toBe(0);
+	});
+
 	test.each([500, 503, 404])('send releases the connection when it throws HTTP %i', async status => {
 		const path = `/stall/${status}`;
 		await expect(service.send(url + path)).rejects.toMatchObject({ statusCode: status });

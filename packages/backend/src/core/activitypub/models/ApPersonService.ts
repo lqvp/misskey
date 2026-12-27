@@ -154,6 +154,10 @@ export class ApPersonService implements OnModuleInit {
 			throw new Error('invalid Actor: wrong id');
 		}
 
+		if (new URL(uri).protocol !== 'https:' || new URL(x.id).protocol !== 'https:') {
+			throw new StatusError('Remote actor identifiers must use HTTPS', 400, 'HTTPS is required');
+		}
+
 		if (!(typeof x.inbox === 'string' && x.inbox.length > 0)) {
 			throw new Error('invalid Actor: wrong inbox');
 		}
@@ -337,7 +341,7 @@ export class ApPersonService implements OnModuleInit {
 		// eslint-disable-next-line no-param-reassign
 		if (resolver == null) resolver = await this.apResolverService.createResolver();
 
-		const object = await resolver.resolve(uri);
+		const object = await resolver.resolve(uri, undefined, true);
 		if (object.id == null) throw new Error('invalid object.id: ' + object.id);
 
 		const person = this.validateActor(object, uri);
@@ -527,7 +531,7 @@ export class ApPersonService implements OnModuleInit {
 		// eslint-disable-next-line no-param-reassign
 		if (resolver == null) resolver = await this.apResolverService.createResolver();
 
-		const object = hint ?? await resolver.resolve(uri);
+		const object = hint ?? await resolver.resolve(uri, undefined, true);
 
 		const person = this.validateActor(object, uri);
 

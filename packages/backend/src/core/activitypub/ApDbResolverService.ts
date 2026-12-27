@@ -137,8 +137,7 @@ export class ApDbResolverService implements OnApplicationShutdown {
 		if (key == null) return null;
 
 		const user = await this.cacheService.findUserById(key.userId).catch(() => null) as MiRemoteUser | null;
-		if (user == null) return null;
-		if (user.isDeleted) return null;
+		if (user == null || user.isDeleted || !user.uri || new URL(user.uri).protocol !== 'https:') return null;
 
 		return {
 			user,
@@ -154,8 +153,10 @@ export class ApDbResolverService implements OnApplicationShutdown {
 		user: MiRemoteUser;
 		key: MiUserPublickey | null;
 	} | null> {
+		if (new URL(uri).protocol !== 'https:') return null;
+
 		const user = await this.apPersonService.resolvePerson(uri) as MiRemoteUser;
-		if (user.isDeleted) return null;
+		if (user.isDeleted || !user.uri || new URL(user.uri).protocol !== 'https:') return null;
 
 		const key = await this.publicKeyByUserIdCache.fetchMaybe(
 			user.id,

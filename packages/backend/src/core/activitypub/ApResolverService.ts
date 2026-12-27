@@ -96,7 +96,7 @@ export class Resolver {
 	}
 
 	@bindThis
-	public async resolve(value: string | IObject, allowSoftfail: FetchAllowSoftFailMask = FetchAllowSoftFailMask.Strict): Promise<IObject> {
+	public async resolve(value: string | IObject, allowSoftfail: FetchAllowSoftFailMask = FetchAllowSoftFailMask.Strict, requireHttps = false): Promise<IObject> {
 		if (typeof value !== 'string') {
 			return value;
 		}
@@ -132,8 +132,8 @@ export class Resolver {
 		}
 
 		const object = (this.user
-			? await this.apRequestService.signedGet(value, this.user, allowSoftfail) as IObject
-			: await this.httpRequestService.getActivityJson(value, undefined, allowSoftfail)) as IObject;
+			? await this.apRequestService.signedGet(value, this.user, allowSoftfail, { requireHttps }) as IObject
+			: await this.httpRequestService.getActivityJson(value, undefined, allowSoftfail, requireHttps)) as IObject;
 
 		if (
 			Array.isArray(object['@context']) ?

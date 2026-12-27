@@ -805,7 +805,7 @@ export class ApInboxService {
 		// eslint-disable-next-line no-param-reassign
 		resolver ??= await this.apResolverService.createResolver();
 
-		const object = await resolver.resolve(activity.object).catch(e => {
+		const object = await resolver.resolve(activity.object, undefined, true).catch(e => {
 			this.logger.error(`Resolution failed: ${e}`);
 			throw e;
 		});
