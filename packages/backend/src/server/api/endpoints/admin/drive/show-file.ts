@@ -9,6 +9,7 @@ import { Endpoint } from '@/server/api/endpoint-base.js';
 import { DI } from '@/di-symbols.js';
 import { RoleService } from '@/core/RoleService.js';
 import { IdService } from '@/core/IdService.js';
+import { getDriveRequestHeaders } from '@/misc/drive-request-headers.js';
 import { ApiError } from '../../../error.js';
 
 export const meta = {
@@ -254,7 +255,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				md5: file.md5,
 				createdAt: this.idService.parse(file.id).date.toISOString(),
 				requestIp: iAmModerator ? file.requestIp : null,
-				requestHeaders: iAmModerator && !ownerIsModerator ? file.requestHeaders : null,
+				requestHeaders: iAmModerator && !ownerIsModerator ? getDriveRequestHeaders(file.requestHeaders) : null,
 			};
 		});
 	}
