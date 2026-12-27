@@ -193,8 +193,7 @@ export class ApRequestService {
 	 * @param url URL to fetch
 	 */
 	@bindThis
-	public async signedGet(url: string, user: { id: MiUser['id'] }, allowSoftfail: FetchAllowSoftFailMask = FetchAllowSoftFailMask.Strict, followAlternate?: boolean): Promise<unknown> {
-		const _followAlternate = followAlternate ?? true;
+	public async signedGet(url: string, user: { id: MiUser['id'] }, allowSoftfail: FetchAllowSoftFailMask = FetchAllowSoftFailMask.Strict, options: { followAlternate?: boolean; requireHttps?: boolean } = {}): Promise<unknown> {
 		const keypair = await this.userKeypairService.getUserKeypair(user.id);
 
 		const req = await ApRequestCreator.createSignedGet({
@@ -210,6 +209,7 @@ export class ApRequestService {
 		const res = await this.httpRequestService.send(url, {
 			method: req.request.method,
 			headers: req.request.headers,
+			requireHttps: options.requireHttps,
 		}, {
 			throwErrorWhenResponseNotOk: true,
 		});
@@ -220,7 +220,7 @@ export class ApRequestService {
 		if (
 			res.ok &&
 			(contentType ?? '').split(';')[0].trimEnd().toLowerCase() === 'text/html' &&
-			_followAlternate === true
+			options.followAlternate !== false
 		) {
 			try {
 				// alternate link は head の直下にあるので、head を読み終えたらボディの残りは読まない
@@ -237,7 +237,7 @@ export class ApRequestService {
 				if (alternate) {
 					const href = alternate.attribs.href;
 					if (href && this.utilityService.punyHost(url) === this.utilityService.punyHost(href)) {
-						return await this.signedGet(href, user, allowSoftfail, false);
+						return await this.signedGet(href, user, allowSoftfail, { ...options, followAlternate: false });
 					}
 				}
 			} catch (_) {

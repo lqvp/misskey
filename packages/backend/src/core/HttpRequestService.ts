@@ -263,7 +263,7 @@ export class HttpRequestService {
 	}
 
 	@bindThis
-	public async getActivityJson(url: string, isLocalAddressAllowed = false, allowSoftfail: FetchAllowSoftFailMask = FetchAllowSoftFailMask.Strict): Promise<IObject> {
+	public async getActivityJson(url: string, isLocalAddressAllowed = false, allowSoftfail: FetchAllowSoftFailMask = FetchAllowSoftFailMask.Strict, requireHttps = false): Promise<IObject> {
 		const res = await this.send(url, {
 			method: 'GET',
 			headers: {
@@ -272,6 +272,7 @@ export class HttpRequestService {
 			timeout: 5000,
 			size: 1024 * 256,
 			isLocalAddressAllowed: isLocalAddressAllowed,
+			requireHttps,
 		}, {
 			throwErrorWhenResponseNotOk: true,
 			validators: [validateContentTypeSetAsActivityPub],
@@ -324,6 +325,7 @@ export class HttpRequestService {
 			timeout?: number,
 			size?: number,
 			isLocalAddressAllowed?: boolean,
+			requireHttps?: boolean,
 		} = {},
 		extra: HttpRequestSendOptions = {
 			throwErrorWhenResponseNotOk: true,
@@ -346,7 +348,13 @@ export class HttpRequestService {
 				},
 				body: args.body,
 				size: args.size ?? 10 * 1024 * 1024,
-				agent: (url) => this.getAgentByUrl(url, false, isLocalAddressAllowed),
+				agent: (url) => {
+					// node-fetch selects an agent again for each redirect.
+					if (args.requireHttps && url.protocol !== 'https:') {
+						throw new StatusError('HTTPS is required', 400, 'HTTPS is required');
+					}
+					return this.getAgentByUrl(url, false, isLocalAddressAllowed);
+				},
 				signal: controller.signal,
 			});
 
