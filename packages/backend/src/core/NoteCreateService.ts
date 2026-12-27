@@ -58,6 +58,7 @@ import { CollapsedQueue } from '@/misc/collapsed-queue.js';
 import { CacheService } from '@/core/CacheService.js';
 import { isQuote, isRenote } from '@/misc/is-renote.js';
 import { extractUrlsForKeyWordCheck } from '@/misc/extract-urls-for-keyword-check.js';
+import { shouldHideNoteByTime } from '@/misc/should-hide-note-by-time.js';
 
 type NotificationType = 'reply' | 'renote' | 'quote' | 'mention';
 
@@ -349,10 +350,13 @@ export class NoteCreateService implements OnApplicationShutdown {
 				}
 			}
 
-			if (renote.visibility === 'followers' && renote.userId !== user.id) {
+			const visibility = this.getReferenceVisibility(renote, user.id);
+			if (visibility == null) {
+				throw new IdentifiableError('53983c56-e163-45a6-942f-4ddc485d4290', 'No such renote target');
+			} else if (visibility === 'followers' && renote.userId !== user.id) {
 				// 他人のfollowers noteはreject
 				throw new IdentifiableError('90b9d6f0-893a-4fef-b0f1-e9a33989f71a', 'Renote target visibility');
-			} else if (renote.visibility === 'specified') {
+			} else if (visibility === 'specified') {
 				// specified / direct noteはreject
 				throw new IdentifiableError('48d7a997-da5c-4716-b3c3-92db3f37bf7d', 'Renote target visibility');
 			}
@@ -383,7 +387,10 @@ export class NoteCreateService implements OnApplicationShutdown {
 				throw new IdentifiableError('60142edb-1519-408e-926d-4f108d27bee0', 'No such reply target');
 			} else if (isRenote(reply) && !isQuote(reply)) {
 				throw new IdentifiableError('f089e4e2-c0e7-4f60-8a23-e5a6bf786b36', 'Cannot reply to pure renote');
-			} else if (!(await this.noteEntityService.isVisibleForMe(reply, user.id))) {
+			}
+
+			const visibility = this.getReferenceVisibility(reply, user.id);
+			if (visibility == null || !(await this.noteEntityService.isVisibleForMe({ ...reply, visibility }, user.id))) {
 				throw new IdentifiableError('11cd37b3-a411-4f77-8633-c580ce6a8dce', 'No such reply target');
 			} else if (reply.visibility === 'specified' && data.visibility !== 'specified') {
 				throw new IdentifiableError('ced780a1-2012-4caf-bc7e-a95a291294cb', 'Cannot reply to specified note with different visibility');
@@ -437,6 +444,20 @@ export class NoteCreateService implements OnApplicationShutdown {
 			apHashtags: data.apHashtags,
 			apEmojis: data.apEmojis,
 		});
+	}
+
+	@bindThis
+	private getReferenceVisibility(note: MiNote, userId: MiUser['id']): MiNote['visibility'] | null {
+		if (note.userId === userId) return note.visibility;
+		if (note.user == null) return null;
+
+		const createdAt = this.idService.parse(note.id).date;
+		if (shouldHideNoteByTime(note.user.makeNotesHiddenBefore, createdAt)) return null;
+		if ((note.visibility === 'public' || note.visibility === 'home') &&
+			shouldHideNoteByTime(note.user.makeNotesFollowersOnlyBefore, createdAt)) {
+			return 'followers';
+		}
+		return note.visibility;
 	}
 
 	@bindThis
@@ -850,7 +871,9 @@ export class NoteCreateService implements OnApplicationShutdown {
 				}
 			});
 
-			this.webhookService.enqueueUserWebhook(user.id, 'note', { note: noteObj });
+			this.webhookService.enqueueUserWebhook(user.id, 'note', async () => ({
+				note: await this.noteEntityService.pack(note, { id: user.id }),
+			}));
 
 			const nm = new NotificationManager(this.mutingsRepository, this.notificationService, this.followingsRepository, user, note);
 
