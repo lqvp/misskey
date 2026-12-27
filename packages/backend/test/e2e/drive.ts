@@ -9,14 +9,17 @@ import * as assert from 'assert';
 import { readFile } from 'node:fs/promises';
 import Fastify from 'fastify';
 import { describe, beforeAll, test } from 'vitest';
-import { api, castAsError, connectStream, post, signup, uploadFile } from '../utils.js';
+import { MiDriveFile } from '@/models/DriveFile.js';
+import { api, castAsError, connectStream, initTestDb, post, signup, uploadFile } from '../utils.js';
 import type * as misskey from 'misskey-js';
 
 describe('Drive', () => {
+	let root: misskey.entities.SignupResponse;
 	let alice: misskey.entities.SignupResponse;
 	let bob: misskey.entities.SignupResponse;
 
 	beforeAll(async () => {
+		root = await signup({ username: 'root' });
 		alice = await signup({ username: 'alice' });
 		bob = await signup({ username: 'bob' });
 	}, 1000 * 60 * 2);
@@ -42,12 +45,32 @@ describe('Drive', () => {
 			url: `${baseUrl}/192.jpg`,
 			marker,
 			force: true,
-		}, alice);
+		}, { ...alice, bearer: true });
 		assert.strictEqual(res.status, 204);
 
 		const file = await uploaded.promise;
 		assert.strictEqual(file.name, '192.jpg');
 		assert.strictEqual(file.type, 'image/jpeg');
+		const db = await initTestDb(true);
+		onTestFinished(() => db.destroy());
+		const files = db.getRepository(MiDriveFile);
+		const stored = await files.findOneByOrFail({ id: file.id });
+		assert.ok(stored.requestHeaders);
+		assert.strictEqual(stored.requestHeaders['content-type'], 'application/json');
+		assert.ok(!Object.hasOwn(stored.requestHeaders, 'authorization'));
+
+		// Verify read-time filtering independently using synthetic legacy metadata.
+		await files.update(file.id, {
+			requestHeaders: {
+				'user-agent': 'legacy-client',
+				Authorization: 'test-token',
+				cookie: 'test-cookie',
+				'x-custom-key': 'test-key',
+			},
+		});
+		const inspected = await api('admin/drive/show-file', { fileId: file.id }, root);
+		assert.strictEqual(inspected.status, 200);
+		assert.deepStrictEqual(inspected.body.requestHeaders, { 'user-agent': 'legacy-client' });
 	}, 10 * 1000);
 
 	test('ローカルからアップロードできる', async () => {

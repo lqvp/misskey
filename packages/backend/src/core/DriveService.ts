@@ -43,6 +43,7 @@ import { correctFilename } from '@/misc/correct-filename.js';
 import { isMimeImage } from '@/misc/is-mime-image.js';
 import { ModerationLogService } from '@/core/ModerationLogService.js';
 import { UtilityService } from '@/core/UtilityService.js';
+import { getDriveRequestHeaders } from '@/misc/drive-request-headers.js';
 
 type AddFileArgs = {
 	/** User who wish to add file */
@@ -595,7 +596,7 @@ export class DriveService {
 		file.blurhash = info.blurhash ?? null;
 		file.isLink = isLink;
 		file.requestIp = requestIp;
-		file.requestHeaders = requestHeaders;
+		file.requestHeaders = getDriveRequestHeaders(requestHeaders);
 		file.maybeSensitive = info.sensitive;
 		file.maybePorn = info.porn;
 		file.isSensitive = user
