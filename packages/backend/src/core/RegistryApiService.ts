@@ -57,7 +57,7 @@ export class RegistryApiService {
 		}
 
 		if (domain == null) {
-			// TODO: サードパーティアプリが傍受出来てしまうのでどうにかする
+			// MainChannel only forwards native registry updates to native sessions.
 			this.globalEventService.publishMainStream(userId, 'registryUpdated', {
 				scope: scope,
 				key: key,
