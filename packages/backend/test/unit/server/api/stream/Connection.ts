@@ -20,6 +20,8 @@ import type { ChannelFollowingService } from '@/core/ChannelFollowingService.js'
 import type { ChannelMutingService } from '@/core/ChannelMutingService.js';
 import type { NotificationService } from '@/core/NotificationService.js';
 import type { ModuleRef } from '@nestjs/core';
+import { DriveChannel } from '@/server/api/stream/channels/drive.js';
+import { MainChannel } from '@/server/api/stream/channels/main.js';
 import { HashtagChannel } from '@/server/api/stream/channels/hashtag.js';
 
 describe('Connection.connectChannel', () => {
@@ -28,7 +30,7 @@ describe('Connection.connectChannel', () => {
 
 	beforeAll(async () => {
 		app = await Test.createTestingModule({
-			providers: [Connection, RoleService, HashtagChannel, { provide: DI.meta, useValue: { rootUserId: 'root' } }],
+			providers: [Connection, RoleService, HashtagChannel, DriveChannel, MainChannel, { provide: DI.meta, useValue: { rootUserId: 'root' } }],
 		}).useMocker(() => mock()).compile();
 	});
 
@@ -36,7 +38,7 @@ describe('Connection.connectChannel', () => {
 		await app.close();
 	});
 
-	async function connect(channel: string, userId: string | null, { permission, params }: { permission?: string[], params?: JsonObject } = {}) {
+	async function connect(channel: string, userId: string | null, { permission, params, publish }: { permission?: string[], params?: JsonObject, publish?: (subscriber: EventEmitter) => void } = {}) {
 		const context = ContextIdFactory.create();
 		app.registerRequestByContextId<ConnectionRequest>({
 			user: userId == null ? null : mock<MiUser>({ id: userId }),
@@ -44,9 +46,11 @@ describe('Connection.connectChannel', () => {
 		}, context);
 		const connection = await app.resolve(Connection, context);
 		const ws = mock<WebSocket>({ readyState: WebSocket.OPEN, bufferedAmount: 0 });
-		await connection.listen(new EventEmitter(), ws);
+		const subscriber = new EventEmitter();
+		await connection.listen(subscriber, ws);
 		try {
 			await connection.connectChannel('a', params, channel, true);
+			publish?.(subscriber);
 			return ws.send.mock.calls.map(([data]) => JSON.parse(data.toString()));
 		} finally {
 			connection.dispose();
@@ -76,6 +80,40 @@ describe('Connection.connectChannel', () => {
 				expect(await connect(channel, user, { permission: ['read:account'] })).toEqual([]);
 			}
 		});
+	});
+
+	test.each([
+		{ permission: undefined, allowed: true },
+		{ permission: ['read:account', 'read:drive'], allowed: true },
+		{ permission: ['read:account'], allowed: false },
+		{ permission: ['read:account', 'write:drive'], allowed: false },
+	])('controls Drive channel admission: permission=$permission', async ({ permission, allowed }) => {
+		expect(await connect('drive', 'member', { permission })).toEqual(allowed ? [connected] : []);
+	});
+
+	test.each([
+		{ permission: undefined, canReadDrive: true },
+		{ permission: ['read:account', 'read:drive'], canReadDrive: true },
+		{ permission: ['read:account'], canReadDrive: false },
+		{ permission: ['read:account', 'write:drive'], canReadDrive: false },
+	])('controls Drive events on main: permission=$permission', async ({ permission, canReadDrive }) => {
+		const file = { id: 'file', url: 'https://example.test/file' };
+		const driveEvents = [
+			{ type: 'driveFileCreated', body: file },
+			{ type: 'urlUploadFinished', body: { marker: 'upload', file } },
+		];
+		const accountEvent = { type: 'readAllNotifications', body: null };
+		const publish = (subscriber: EventEmitter) => {
+			for (const event of [...driveEvents, accountEvent]) {
+				subscriber.emit('mainStream:member', event);
+			}
+		};
+
+		const expected = [...(canReadDrive ? driveEvents : []), accountEvent];
+		expect(await connect('main', 'member', { permission, publish })).toEqual([
+			connected,
+			...expected.map(event => ({ type: 'channel', body: { id: 'a', ...event } })),
+		]);
 	});
 
 	test('allows anonymous access to public channels', async () => {
