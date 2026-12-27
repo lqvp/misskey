@@ -20,7 +20,9 @@ import type { ChannelFollowingService } from '@/core/ChannelFollowingService.js'
 import type { ChannelMutingService } from '@/core/ChannelMutingService.js';
 import type { NotificationService } from '@/core/NotificationService.js';
 import type { ModuleRef } from '@nestjs/core';
+import { DriveChannel } from '@/server/api/stream/channels/drive.js';
 import { HashtagChannel } from '@/server/api/stream/channels/hashtag.js';
+import { MainChannel } from '@/server/api/stream/channels/main.js';
 
 describe('Connection.connectChannel', () => {
 	const connected = { type: 'connected', body: { id: 'a' } };
@@ -28,7 +30,7 @@ describe('Connection.connectChannel', () => {
 
 	beforeAll(async () => {
 		app = await Test.createTestingModule({
-			providers: [Connection, RoleService, HashtagChannel, { provide: DI.meta, useValue: { rootUserId: 'root' } }],
+			providers: [Connection, RoleService, DriveChannel, HashtagChannel, MainChannel, { provide: DI.meta, useValue: { rootUserId: 'root' } }],
 		}).useMocker(() => mock()).compile();
 	});
 
@@ -36,7 +38,11 @@ describe('Connection.connectChannel', () => {
 		await app.close();
 	});
 
-	async function connect(channel: string, userId: string | null, { permission, params }: { permission?: string[], params?: JsonObject } = {}) {
+	async function connect(channel: string, userId: string | null, { permission, params, mainEvent }: {
+		permission?: string[],
+		params?: JsonObject,
+		mainEvent?: { type: string, body: JsonObject },
+	} = {}) {
 		const context = ContextIdFactory.create();
 		app.registerRequestByContextId<ConnectionRequest>({
 			user: userId == null ? null : mock<MiUser>({ id: userId }),
@@ -44,9 +50,11 @@ describe('Connection.connectChannel', () => {
 		}, context);
 		const connection = await app.resolve(Connection, context);
 		const ws = mock<WebSocket>({ readyState: WebSocket.OPEN, bufferedAmount: 0 });
-		await connection.listen(new EventEmitter(), ws);
+		const subscriber = new EventEmitter();
+		await connection.listen(subscriber, ws);
 		try {
 			await connection.connectChannel('a', params, channel, true);
+			if (mainEvent) subscriber.emit(`mainStream:${userId}`, mainEvent);
 			return ws.send.mock.calls.map(([data]) => JSON.parse(data.toString()));
 		} finally {
 			connection.dispose();
@@ -80,6 +88,39 @@ describe('Connection.connectChannel', () => {
 
 	test('allows anonymous access to public channels', async () => {
 		expect(await connect('hashtag', null, { params: { q: [['test']] } })).toEqual([connected]);
+	});
+
+	test.each([
+		['newChatMessage', 'read:chat'],
+		['notification', 'read:notifications'],
+		['unreadNotification', 'read:notifications'],
+		['driveFileCreated', 'read:drive'],
+		['urlUploadFinished', 'read:drive'],
+		['signin', null],
+		['registryUpdated', null],
+	] as const)('limits delivery of %s to authorized connections', async (type, scope) => {
+		const mainEvent = { type, body: { id: 'fixture' } };
+		const delivered = [connected, { type: 'channel', body: { id: 'a', ...mainEvent } }];
+
+		expect(await connect('main', 'member', { mainEvent })).toEqual(delivered);
+		expect(await connect('main', 'member', { mainEvent, permission: ['read:account'] })).toEqual([connected]);
+		if (scope) {
+			expect(await connect('main', 'member', { mainEvent, permission: ['read:account', scope] })).toEqual(delivered);
+		}
+	});
+
+	test('preserves account event delivery to apps with read:account', async () => {
+		const mainEvent = { type: 'followed', body: { id: 'other-user' } };
+		expect(await connect('main', 'member', { mainEvent, permission: ['read:account'] })).toEqual([
+			connected,
+			{ type: 'channel', body: { id: 'a', ...mainEvent } },
+		]);
+	});
+
+	test('requires read:drive for application access to the dedicated drive channel', async () => {
+		expect(await connect('drive', 'member', { permission: ['read:account'] })).toEqual([]);
+		expect(await connect('drive', 'member', { permission: ['read:account', 'read:drive'] })).toEqual([connected]);
+		expect(await connect('drive', 'member')).toEqual([connected]);
 	});
 });
 
