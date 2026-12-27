@@ -386,6 +386,38 @@ describe('SystemWebhookService', () => {
 		});
 
 		describe('fetchActiveSystemWebhooks', () => {
+			test.each(['systemWebhookUpdated', 'systemWebhookDeleted'])('pending readers see the current active webhooks after %s', async (type) => {
+				const revokedWebhook = await createWebhook({ isActive: true });
+				const remainingWebhook = await createWebhook({ isActive: true });
+				const snapshot = Promise.withResolvers<MiSystemWebhook[]>();
+				const getMany = vi.fn()
+					.mockReturnValueOnce(snapshot.promise)
+					.mockResolvedValueOnce([remainingWebhook]);
+				const createQueryBuilder = systemWebhooksRepository.createQueryBuilder.bind(systemWebhooksRepository);
+				const query = vi.spyOn(systemWebhooksRepository, 'createQueryBuilder')
+					.mockImplementation((alias, runner) => {
+						const builder = createQueryBuilder(alias, runner);
+						vi.spyOn(builder, 'getMany').mockImplementation(getMany);
+						return builder;
+					});
+
+				try {
+					const first = service.fetchActiveSystemWebhooks();
+					const second = service.fetchActiveSystemWebhooks();
+					app.get(DI.redisForSub).emit('message', 'misskey', JSON.stringify({
+						channel: 'internal',
+						message: { type, body: { ...revokedWebhook, isActive: false } },
+					}));
+					snapshot.resolve([revokedWebhook, remainingWebhook]);
+
+					await expect(Promise.all([first, second])).resolves.toEqual([[remainingWebhook], [remainingWebhook]]);
+					await expect(service.fetchActiveSystemWebhooks()).resolves.toEqual([remainingWebhook]);
+					expect(getMany).toHaveBeenCalledTimes(2);
+				} finally {
+					query.mockRestore();
+				}
+			});
+
 			describe('systemWebhookCreated', () => {
 				test('ActiveなWebhookが追加された時、キャッシュに追加されている', async () => {
 					const webhook = await service.createSystemWebhook(

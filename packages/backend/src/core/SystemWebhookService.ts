@@ -51,6 +51,8 @@ export type SystemWebhookPayload<T extends SystemWebhookEventType> =
 @Injectable()
 export class SystemWebhookService implements OnApplicationShutdown {
 	private activeSystemWebhooksFetched = false;
+	private activeSystemWebhooksLoading?: Promise<void>;
+	private activeSystemWebhooksChanged = false;
 	private activeSystemWebhooks: MiSystemWebhook[] = [];
 
 	constructor(
@@ -69,13 +71,38 @@ export class SystemWebhookService implements OnApplicationShutdown {
 	@bindThis
 	public async fetchActiveSystemWebhooks() {
 		if (!this.activeSystemWebhooksFetched) {
-			this.activeSystemWebhooks = await this.systemWebhooksRepository.findBy({
-				isActive: true,
+			this.activeSystemWebhooksLoading ??= this.loadActiveSystemWebhooks().finally(() => {
+				this.activeSystemWebhooksLoading = undefined;
 			});
-			this.activeSystemWebhooksFetched = true;
+			await this.activeSystemWebhooksLoading;
 		}
 
 		return this.activeSystemWebhooks;
+	}
+
+	private async loadActiveSystemWebhooks(): Promise<void> {
+		let webhooks: MiSystemWebhook[];
+		// Mutations publish after writing to the database. If an event arrives
+		// during the read, query again instead of caching a potentially stale result.
+		do {
+			this.activeSystemWebhooksChanged = false;
+			webhooks = await this.readActiveSystemWebhooks();
+		} while (this.activeSystemWebhooksChanged);
+
+		this.activeSystemWebhooks = webhooks;
+		this.activeSystemWebhooksFetched = true;
+	}
+
+	private async readActiveSystemWebhooks(): Promise<MiSystemWebhook[]> {
+		// A replica may still be behind the mutation that triggered the retry.
+		const runner = this.systemWebhooksRepository.manager.dataSource.createQueryRunner('master');
+		try {
+			return await this.systemWebhooksRepository.createQueryBuilder('systemWebhook', runner)
+				.setFindOptions({ where: { isActive: true } })
+				.getMany();
+		} finally {
+			await runner.release();
+		}
 	}
 
 	/**
@@ -218,6 +245,13 @@ export class SystemWebhookService implements OnApplicationShutdown {
 		}
 
 		const { type, body } = obj.message as GlobalEvents['internal']['payload'];
+		if (!this.activeSystemWebhooksFetched) {
+			if (type === 'systemWebhookCreated' || type === 'systemWebhookUpdated' || type === 'systemWebhookDeleted') {
+				this.activeSystemWebhooksChanged = true;
+			}
+			return;
+		}
+
 		switch (type) {
 			case 'systemWebhookCreated': {
 				if (body.isActive) {
