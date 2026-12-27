@@ -5,7 +5,9 @@
 
 import { Test } from '@nestjs/testing';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
-import { mockDeep, mockReset } from 'vitest-mock-extended';
+import { mockDeep, mockReset, type DeepMockProxy } from 'vitest-mock-extended';
+import type { EntityManager, Repository } from 'typeorm';
+import { MiBlocking } from '@/models/Blocking.js';
 import type { FollowingsRepository, FollowRequestsRepository, MiFollowing, MiFollowRequest, MiMeta, UserProfilesRepository, UsersRepository } from '@/models/_.js';
 import type { MiLocalUser, MiRemoteUser, MiUser } from '@/models/User.js';
 import type { Config } from '@/config.js';
@@ -18,6 +20,14 @@ import { QueueService } from '@/core/QueueService.js';
 import { UtilityService } from '@/core/UtilityService.js';
 import { CacheService } from '@/core/CacheService.js';
 import type { UserBlockingService } from '@/core/UserBlockingService.js';
+
+function mockRelationshipTransaction(followings: DeepMockProxy<FollowingsRepository>) {
+	followings.manager.transaction.mockImplementation((async (
+		isolationOrWork: string | ((manager: EntityManager) => Promise<unknown>),
+		work?: (manager: EntityManager) => Promise<unknown>,
+	) => (typeof isolationOrWork === 'function' ? isolationOrWork : work!)(followings.manager)) as typeof followings.manager.transaction);
+	followings.manager.withRepository.mockImplementation(repository => repository);
+}
 
 describe('鍵解除時のフォローリクエスト承認', () => {
 	let service: UserFollowingService;
@@ -39,6 +49,7 @@ describe('鍵解除時のフォローリクエスト承認', () => {
 		mockReset(followings);
 		mockReset(userEntity);
 		mockReset(idService);
+		mockRelationshipTransaction(followings);
 		const module = await Test.createTestingModule({
 			providers: [
 				UserFollowingService,
@@ -111,6 +122,9 @@ describe('Undo / Reject が元の Follow アクティビティの ID を参照�
 	const queue = mockDeep<QueueService>();
 	const cache = mockDeep<CacheService>();
 	const blocking = mockDeep<UserBlockingService>();
+	const blockRows = mockDeep<Repository<MiBlocking>>();
+	const profiles = mockDeep<UserProfilesRepository>();
+	const ids = mockDeep<IdService>();
 
 	const localUser = {
 		id: 'local', host: null, uri: null, inbox: null, sharedInbox: null, movedToUri: null,
@@ -134,6 +148,14 @@ describe('Undo / Reject が元の Follow アクティビティの ID を参照�
 		mockReset(queue);
 		mockReset(cache);
 		mockReset(blocking);
+		mockReset(blockRows);
+		mockReset(profiles);
+		mockRelationshipTransaction(followings);
+		followings.manager.getRepository.mockReturnValue(blockRows);
+		blockRows.findBy.mockResolvedValue([]);
+		followings.delete.mockResolvedValue({ affected: 1, raw: [] });
+		profiles.findOneByOrFail.mockResolvedValue({} as never);
+		ids.parse.mockReturnValue({ date: new Date(0) });
 
 		const module = await Test.createTestingModule({
 			providers: [
@@ -143,6 +165,8 @@ describe('Undo / Reject が元の Follow アクティビティの ID を参照�
 				{ provide: DI.meta, useValue: { enableStatsForFederatedInstances: false } as MiMeta },
 				{ provide: DI.usersRepository, useValue: users },
 				{ provide: DI.followRequestsRepository, useValue: requests },
+				{ provide: DI.userProfilesRepository, useValue: profiles },
+				{ provide: IdService, useValue: ids },
 				{ provide: DI.followingsRepository, useValue: followings as unknown }, // 型推論が TS2590 (union type too complex) になるため unknown にする
 				{ provide: UserEntityService, useValue: userEntity },
 				{ provide: UtilityService, useValue: utility },
@@ -182,11 +206,34 @@ describe('Undo / Reject が元の Follow アクティビティの ID を参照�
 			expect(followings.insert).toHaveBeenCalledWith(expect.objectContaining({ requestId: REMOTE_FOLLOW_ID }));
 		});
 
+		test('rejects a remote follow when the local block commits before the insert', async () => {
+			users.findOneByOrFail.mockResolvedValueOnce(remoteUser).mockResolvedValueOnce(localUser);
+			followings.existsBy.mockResolvedValue(false);
+			// The first two reads see no block. The check under the write lock sees the committed block.
+			blockRows.findBy.mockResolvedValueOnce([]).mockResolvedValueOnce([])
+				.mockResolvedValue([{ blockerId: localUser.id, blockeeId: remoteUser.id } as MiBlocking]);
+
+			await service.follow(remoteUser, localUser, { requestId: REMOTE_FOLLOW_ID });
+
+			expect(followings.insert).not.toHaveBeenCalled();
+			expect(requests.insertOne).not.toHaveBeenCalled();
+			expect(lastDelivered()?.type).toBe('Reject');
+			expect(lastDelivered()?.object.id).toBe(REMOTE_FOLLOW_ID);
+		});
+
+		test('does not approve a leftover follow request from a blocked follower', async () => {
+			requests.findOneBy.mockResolvedValue({ id: 'req1', requestId: REMOTE_FOLLOW_ID } as MiFollowRequest);
+			blockRows.findBy.mockResolvedValue([{ blockerId: localUser.id, blockeeId: remoteUser.id } as MiBlocking]);
+
+			await expect(service.acceptFollowRequest(localUser, remoteUser)).rejects.toThrow('No follow request.');
+			expect(followings.insert).not.toHaveBeenCalled();
+			expect(queue.deliver).not.toHaveBeenCalled();
+		});
+
 		test('フォロー済みのリモートユーザーから再度 Follow を受け取ったとき、保存する Follow の ID を更新する', async () => {
 			const newFollowId = 'https://remote.example/follows/2';
 			users.findOneByOrFail.mockResolvedValueOnce(remoteUser).mockResolvedValueOnce(localUser);
-			blocking.checkBlocked.mockResolvedValue(false);
-			followings.exists.mockResolvedValue(true);
+			followings.existsBy.mockResolvedValue(true);
 
 			await service.follow(remoteUser, localUser, { requestId: newFollowId });
 

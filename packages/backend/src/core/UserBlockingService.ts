@@ -5,7 +5,7 @@
 
 import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
-import { In } from 'typeorm';
+import { In, type EntityManager } from 'typeorm';
 import { IdService } from '@/core/IdService.js';
 import type { MiUser } from '@/models/User.js';
 import type { MiBlocking } from '@/models/Blocking.js';
@@ -21,6 +21,7 @@ import { UserWebhookService } from '@/core/UserWebhookService.js';
 import { bindThis } from '@/decorators.js';
 import { CacheService } from '@/core/CacheService.js';
 import { UserFollowingService } from '@/core/UserFollowingService.js';
+import { withRelationshipLock } from '@/misc/relationship-lock.js';
 import { UserListService } from '@/core/UserListService.js';
 
 @Injectable()
@@ -63,10 +64,6 @@ export class UserBlockingService implements OnModuleInit {
 	@bindThis
 	public async block(blocker: MiUser, blockee: MiUser, silent = false) {
 		await Promise.all([
-			this.cancelRequest(blocker, blockee, silent),
-			this.cancelRequest(blockee, blocker, silent),
-			this.userFollowingService.unfollow(blocker, blockee, silent),
-			this.userFollowingService.unfollow(blockee, blocker, silent),
 			// ブロックされたことがリアルタイムで伝わってしまうため、クライアントには通知しない
 			this.userListService.removeMemberFromAllLists(blockee, blocker, { notifyClients: false }),
 			this.removeRoomInvitations(blocker, blockee),
@@ -81,7 +78,18 @@ export class UserBlockingService implements OnModuleInit {
 			blockeeId: blockee.id,
 		} as MiBlocking;
 
-		await this.blockingsRepository.insert(blocking);
+		const outcomes = await withRelationshipLock(this.blockingsRepository.manager, blocker.id, blockee.id, async manager => {
+			const outcomes = [
+				await this.cancelRequest(manager, blocker, blockee, silent),
+				await this.cancelRequest(manager, blockee, blocker, silent),
+				await this.userFollowingService.removeFollowing(manager, blocker, blockee, silent),
+				await this.userFollowingService.removeFollowing(manager, blockee, blocker, silent),
+			];
+			await manager.withRepository(this.blockingsRepository).insert(blocking);
+			return outcomes;
+		});
+
+		for (const notify of outcomes) notify?.();
 
 		this.cacheService.userBlockingCache.refresh(blocker.id);
 		this.cacheService.userBlockedCache.refresh(blockee.id);
@@ -98,8 +106,9 @@ export class UserBlockingService implements OnModuleInit {
 	}
 
 	@bindThis
-	private async cancelRequest(follower: MiUser, followee: MiUser, silent = false) {
-		const request = await this.followRequestsRepository.findOneBy({
+	private async cancelRequest(manager: EntityManager, follower: MiUser, followee: MiUser, silent = false) {
+		const requests = manager.withRepository(this.followRequestsRepository);
+		const request = await requests.findOneBy({
 			followeeId: followee.id,
 			followerId: follower.id,
 		});
@@ -108,37 +117,37 @@ export class UserBlockingService implements OnModuleInit {
 			return;
 		}
 
-		await this.followRequestsRepository.delete({
-			followeeId: followee.id,
-			followerId: follower.id,
-		});
+		const deleted = await requests.delete(request.id);
+		if (!deleted.affected) return;
 
-		if (this.userEntityService.isLocalUser(followee)) {
-			this.userEntityService.pack(followee, followee, {
-				schema: 'MeDetailed',
-			}).then(packed => this.globalEventService.publishMainStream(followee.id, 'meUpdated', packed));
-		}
+		return () => {
+			if (this.userEntityService.isLocalUser(followee)) {
+				this.userEntityService.pack(followee, followee, {
+					schema: 'MeDetailed',
+				}).then(packed => this.globalEventService.publishMainStream(followee.id, 'meUpdated', packed));
+			}
 
-		if (this.userEntityService.isLocalUser(follower) && !silent) {
-			this.userEntityService.pack(followee, follower, {
-				schema: 'UserDetailedNotMe',
-			}).then(async packed => {
-				this.globalEventService.publishMainStream(follower.id, 'unfollow', packed);
-				this.webhookService.enqueueUserWebhook(follower.id, 'unfollow', { user: packed });
-			});
-		}
+			if (this.userEntityService.isLocalUser(follower) && !silent) {
+				this.userEntityService.pack(followee, follower, {
+					schema: 'UserDetailedNotMe',
+				}).then(async packed => {
+					this.globalEventService.publishMainStream(follower.id, 'unfollow', packed);
+					this.webhookService.enqueueUserWebhook(follower.id, 'unfollow', { user: packed });
+				});
+			}
 
-		// リモートにフォローリクエストをしていたらUndoFollow送信
-		if (this.userEntityService.isLocalUser(follower) && this.userEntityService.isRemoteUser(followee)) {
-			const content = this.apRendererService.addContext(this.apRendererService.renderUndo(this.apRendererService.renderFollow(follower, followee, this.apRendererService.getLocalFollowRequestActivityId(request)), follower));
-			this.queueService.deliver(follower, content, followee.inbox, false);
-		}
+			// リモートにフォローリクエストをしていたらUndoFollow送信
+			if (this.userEntityService.isLocalUser(follower) && this.userEntityService.isRemoteUser(followee)) {
+				const content = this.apRendererService.addContext(this.apRendererService.renderUndo(this.apRendererService.renderFollow(follower, followee, this.apRendererService.getLocalFollowRequestActivityId(request)), follower));
+				this.queueService.deliver(follower, content, followee.inbox, false);
+			}
 
-		// リモートからフォローリクエストを受けていたらReject送信
-		if (this.userEntityService.isRemoteUser(follower) && this.userEntityService.isLocalUser(followee)) {
-			const content = this.apRendererService.addContext(this.apRendererService.renderReject(this.apRendererService.renderFollow(follower, followee, request.requestId!), followee));
-			this.queueService.deliver(followee, content, follower.inbox, false);
-		}
+			// リモートからフォローリクエストを受けていたらReject送信
+			if (this.userEntityService.isRemoteUser(follower) && this.userEntityService.isLocalUser(followee)) {
+				const content = this.apRendererService.addContext(this.apRendererService.renderReject(this.apRendererService.renderFollow(follower, followee, request.requestId!), followee));
+				this.queueService.deliver(followee, content, follower.inbox, false);
+			}
+		};
 	}
 
 	@bindThis
@@ -160,9 +169,11 @@ export class UserBlockingService implements OnModuleInit {
 
 	@bindThis
 	public async unblock(blocker: MiUser, blockee: MiUser) {
-		const blocking = await this.blockingsRepository.findOneBy({
-			blockerId: blocker.id,
-			blockeeId: blockee.id,
+		const blocking = await withRelationshipLock(this.blockingsRepository.manager, blocker.id, blockee.id, async manager => {
+			const blockings = manager.withRepository(this.blockingsRepository);
+			const blocking = await blockings.findOneBy({ blockerId: blocker.id, blockeeId: blockee.id });
+			if (blocking != null) await blockings.delete(blocking.id);
+			return blocking;
 		});
 
 		if (blocking == null) {
@@ -174,8 +185,6 @@ export class UserBlockingService implements OnModuleInit {
 		// them in the query above and can just manually insert them here.
 		blocking.blocker = blocker;
 		blocking.blockee = blockee;
-
-		await this.blockingsRepository.delete(blocking.id);
 
 		this.cacheService.userBlockingCache.refresh(blocker.id);
 		this.cacheService.userBlockedCache.refresh(blockee.id);

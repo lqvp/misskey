@@ -4,7 +4,7 @@
  */
 
 import { Inject, Injectable } from '@nestjs/common';
-import { IsNull, Not } from 'typeorm';
+import { MiBlocking } from '@/models/Blocking.js';
 import { DI } from '@/di-symbols.js';
 import type { FollowingsRepository } from '@/models/_.js';
 import type { MiLocalUser, MiRemoteUser, MiUser } from '@/models/User.js';
@@ -115,16 +115,22 @@ class DeliverManager {
 			// followers deliver
 			// TODO: SELECT DISTINCT ON ("followerSharedInbox") "followerSharedInbox" みたいな問い合わせにすればよりパフォーマンス向上できそう
 			// ただ、sharedInboxがnullなリモートユーザーも稀におり、その対応ができなさそう？
-			const followers = await this.followingsRepository.find({
-				where: {
-					followeeId: this.actor.id,
-					followerHost: Not(IsNull()),
-				},
-				select: {
-					followerSharedInbox: true,
-					followerInbox: true,
-				},
-			});
+			// A replica may still have a relationship removed by a committed block.
+			const runner = this.followingsRepository.manager.dataSource.createQueryRunner('master');
+			const followers = await (async () => {
+				try {
+					const query = this.followingsRepository.createQueryBuilder('following', runner)
+						.select(['following.followerSharedInbox', 'following.followerInbox'])
+						.where('following.followeeId = :actorId', { actorId: this.actor.id })
+						.andWhere('following.followerHost IS NOT NULL');
+					const blocked = query.subQuery().select('1').from(MiBlocking, 'blocking')
+						.where('blocking.blockerId = following.followeeId AND blocking.blockeeId = following.followerId')
+						.orWhere('blocking.blockerId = following.followerId AND blocking.blockeeId = following.followeeId');
+					return await query.andWhere(`NOT EXISTS ${blocked.getQuery()}`).getMany();
+				} finally {
+					await runner.release();
+				}
+			})();
 
 			for (const following of followers) {
 				const inbox = following.followerSharedInbox ?? following.followerInbox;
