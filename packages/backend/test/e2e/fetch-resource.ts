@@ -7,7 +7,8 @@ process.env.NODE_ENV = 'test';
 
 import * as assert from 'assert';
 import { beforeAll, beforeEach, describe, test } from 'vitest';
-import { api, channel, clip, galleryPost, page, play, post, signup, simpleGet, uploadFile } from '../utils.js';
+import { api, channel, clip, galleryPost, page, play, post, relativeFetch, signup, simpleGet, uploadFile } from '../utils.js';
+import { loadConfig } from '@/config.js';
 import { findMetaContent } from '@/misc/parse-untrusted-html.js';
 import type { SimpleGetResponse } from '../utils.js';
 import type * as misskey from 'misskey-js';
@@ -22,6 +23,60 @@ const UNSPECIFIED = '*/*';
 const AP = 'application/activity+json; charset=utf-8';
 const HTML = 'text/html; charset=utf-8';
 const JSON_UTF8 = 'application/json; charset=utf-8';
+
+describe('/flush', () => {
+	const origin = new URL(loadConfig().url).origin;
+
+	test.each(['GET', 'HEAD'])('%s leaves browser data untouched', async (method) => {
+		const res = await relativeFetch('/flush', {
+			method,
+			headers: { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' },
+		});
+		assert.strictEqual(res.status, 200);
+		assert.strictEqual(res.headers.get('content-type'), HTML);
+		assert.strictEqual(res.headers.get('x-frame-options'), 'DENY');
+		assert.strictEqual(res.headers.get('cache-control'), 'no-store');
+		assert.strictEqual(res.headers.get('clear-site-data'), null);
+		assert.strictEqual(res.headers.get('set-cookie'), null);
+		if (method === 'GET') {
+			const body = await res.text();
+			assert.match(body, /<form[^>]+method="post"[^>]+action="\/flush"/);
+			assert.doesNotMatch(body, /<script\b/);
+		}
+	});
+
+	test.each<[string, Record<string, string>]>([
+		['missing origin', {}],
+		['opaque origin', { Origin: 'null' }],
+		['foreign origin', { Origin: 'https://example.org' }],
+		['same host with a different scheme', { Origin: origin.replace(/^https?:/, origin.startsWith('https:') ? 'http:' : 'https:') }],
+		['subresource', { Origin: origin, 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty' }],
+	])('rejects POST with %s', async (_, headers) => {
+		const res = await relativeFetch('/flush', { method: 'POST', headers });
+		assert.strictEqual(res.status, 403);
+		assert.strictEqual(res.headers.get('clear-site-data'), null);
+		assert.strictEqual(res.headers.get('set-cookie'), null);
+		assert.doesNotMatch(await res.text(), /flush\.js/);
+	});
+
+	test('accepts the same-origin confirmation form', async () => {
+		const res = await relativeFetch('/flush', {
+			method: 'POST',
+			headers: {
+				Origin: origin,
+				'Content-Type': 'text/plain',
+				'Sec-Fetch-Mode': 'navigate',
+				'Sec-Fetch-Dest': 'document',
+			},
+			body: '',
+		});
+		assert.strictEqual(res.status, 200);
+		assert.strictEqual(res.headers.get('cache-control'), 'no-store');
+		assert.strictEqual(res.headers.get('clear-site-data'), origin.startsWith('https:') ? '"*"' : null);
+		assert.match(res.headers.get('set-cookie') ?? '', /^http-flush-failed=1;/);
+		assert.match(await res.text(), /<script[^>]+src="\/static-assets\/misc\/flush\.js/);
+	});
+});
 
 describe('Webリソース', () => {
 	let alice: misskey.entities.SignupResponse;
@@ -105,7 +160,6 @@ describe('Webリソース', () => {
 		{ path: '/_info_card_', type: HTML },
 		{ path: '/bios', type: HTML },
 		{ path: '/cli', type: HTML },
-		{ path: '/flush', type: HTML },
 		{ path: '/robots.txt', type: 'text/plain; charset=UTF-8' },
 		{ path: '/favicon.ico', type: 'image/vnd.microsoft.icon' },
 		{ path: '/opensearch.xml', type: 'application/opensearchdescription+xml' },

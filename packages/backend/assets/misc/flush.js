@@ -1,8 +1,9 @@
 (async () => {
-	const msg = document.getElementById('msg');
+	const msg = document.getElementById('flush-result');
+	if (!msg) return;
 	const successText = `\nSuccess Flush! <a href="/">Back to Misskey</a>\n成功しました。<a href="/">Misskeyを開き直してください。</a>`;
 
-	if (!document.cookie) {
+	if (!document.cookie.split(';').some(cookie => cookie.trim() === 'http-flush-failed=1')) {
 		message('Your site data is fully cleared by your browser.');
 		message(successText);
 	} else {
@@ -19,7 +20,7 @@
 
 			await Promise.all(idbPromises);
 
-			if (navigator.serviceWorker.controller) {
+			if (navigator.serviceWorker?.controller) {
 				navigator.serviceWorker.controller.postMessage('clear');
 				await navigator.serviceWorker.getRegistrations()
 					.then(registrations => {

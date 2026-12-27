@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-export function FlushPage(props?: {}) {
+export function FlushPage(props: { confirmed: boolean }) {
 	return (
 		<>
 			{'<!DOCTYPE html>'}
@@ -14,8 +14,20 @@ export function FlushPage(props?: {}) {
 					<title>Clear preferences and cache</title>
 				</head>
 				<body>
-					<div id="msg"></div>
-					<script src="/static-assets/misc/flush.js"></script>
+					{props.confirmed ? (
+						<>
+							<div id="flush-result"></div>
+							<script src="/static-assets/misc/flush.js?v=2"></script>
+						</>
+					) : (
+						<form method="post" action="/flush" enctype="text/plain">
+							<p>This clears Misskey’s browser data, including saved preferences, and may sign you out.</p>
+							<p>保存済みの設定など、Misskeyのブラウザデータを消去します。ログアウトする場合があります。</p>
+							<button type="submit">Clear browser data / ブラウザデータを消去</button>
+							{' '}
+							<a href="/">Cancel / キャンセル</a>
+						</form>
+					)}
 				</body>
 			</html>
 		</>
