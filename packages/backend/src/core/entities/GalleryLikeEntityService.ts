@@ -7,6 +7,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { DI } from '@/di-symbols.js';
 import type { GalleryLikesRepository } from '@/models/_.js';
 import type { } from '@/models/Blocking.js';
+import type { MiUser } from '@/models/User.js';
 import type { MiGalleryLike } from '@/models/GalleryLike.js';
 import { bindThis } from '@/decorators.js';
 import { GalleryPostEntityService } from './GalleryPostEntityService.js';
@@ -24,7 +25,7 @@ export class GalleryLikeEntityService {
 	@bindThis
 	public async pack(
 		src: MiGalleryLike['id'] | MiGalleryLike,
-		me?: any,
+		me: { id: MiUser['id'] },
 	) {
 		const like = typeof src === 'object' ? src : await this.galleryLikesRepository.findOneByOrFail({ id: src });
 
@@ -37,7 +38,7 @@ export class GalleryLikeEntityService {
 	@bindThis
 	public packMany(
 		likes: any[],
-		me: any,
+		me: { id: MiUser['id'] },
 	) {
 		return Promise.all(likes.map(x => this.pack(x, me)));
 	}

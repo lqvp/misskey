@@ -25,7 +25,6 @@ import type {
 	ChannelsRepository,
 	ClipsRepository,
 	FlashsRepository,
-	GalleryPostsRepository,
 	MiMeta,
 	NotesRepository,
 	PagesRepository,
@@ -92,9 +91,6 @@ export class ClientServerService {
 
 		@Inject(DI.notesRepository)
 		private notesRepository: NotesRepository,
-
-		@Inject(DI.galleryPostsRepository)
-		private galleryPostsRepository: GalleryPostsRepository,
 
 		@Inject(DI.channelsRepository)
 		private channelsRepository: ChannelsRepository,
@@ -711,18 +707,17 @@ export class ClientServerService {
 
 		// Gallery post
 		fastify.get<{ Params: { post: string; } }>('/gallery/:post', async (request, reply) => {
-			const post = await this.galleryPostsRepository.findOneBy({ id: request.params.post });
+			const post = await this.galleryPostEntityService.packById(request.params.post, null);
 
 			if (post) {
-				const _post = await this.galleryPostEntityService.pack(post);
+				reply.header('Cache-Control', 'private, no-store');
 				const profile = await this.userProfilesRepository.findOneByOrFail({ userId: post.userId });
-				reply.header('Cache-Control', 'public, max-age=15');
 				if (profile.preventAiLearning) {
 					reply.header('X-Robots-Tag', 'noimageai');
 					reply.header('X-Robots-Tag', 'noai');
 				}
 				return await HtmlTemplateService.replyHtml(reply, GalleryPostPage({
-					galleryPost: _post,
+					galleryPost: post,
 					profile,
 					...(await this.htmlTemplateService.getCommonData()),
 				}));

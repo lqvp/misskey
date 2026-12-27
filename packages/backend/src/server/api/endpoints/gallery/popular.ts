@@ -44,9 +44,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				.andWhere('post.likedCount > 0')
 				.orderBy('post.likedCount', 'DESC');
 
-			const posts = await query.limit(10).getMany();
-
-			return await this.galleryPostEntityService.packMany(posts, me);
+			return await this.galleryPostEntityService.packQuery(query.limit(10), me);
 		});
 	}
 }

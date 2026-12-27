@@ -6,8 +6,9 @@
 process.env.NODE_ENV = 'test';
 
 import * as assert from 'assert';
-import { beforeAll, beforeEach, describe, test } from 'vitest';
-import { api, channel, clip, galleryPost, page, play, post, signup, simpleGet, uploadFile } from '../utils.js';
+import { beforeAll, beforeEach, describe, test, vi } from 'vitest';
+import { api, channel, clip, galleryPost, initTestDb, page, play, post, signup, simpleGet, uploadFile } from '../utils.js';
+import { MiUser } from '@/models/User.js';
 import { findMetaContent } from '@/misc/parse-untrusted-html.js';
 import type { SimpleGetResponse } from '../utils.js';
 import type * as misskey from 'misskey-js';
@@ -452,6 +453,80 @@ describe('Webリソース', () => {
 			// FIXME: misskey:gallery-post-idみたいなmetaタグの設定がない
 			// TODO profile.noCrawleの検証
 			// TODO twitter:creatorの検証
+		});
+
+		test('enforces guest visibility in gallery listings, detail, and previews', async () => {
+			const author = await signup({ username: 'gallery_author' });
+			const file = (await uploadFile(author)).body!;
+			const restrictedPost = await galleryPost(author, {
+				title: 'Restricted gallery title',
+				description: 'Restricted gallery description',
+				fileIds: [file.id],
+			});
+
+			for (const id of [aliceGalleryPost.id, restrictedPost.id]) {
+				assert.strictEqual((await api('gallery/posts/like', { postId: id }, bob)).status, 204);
+				await vi.waitFor(async () => {
+					const result = await api('gallery/posts/show', { postId: id }, bob);
+					assert.strictEqual(result.body.likedCount, 1);
+				});
+			}
+
+			const setServerPolicy = async (ugcVisibilityForVisitor: 'all' | 'local' | 'none') => {
+				assert.strictEqual((await api('admin/update-meta', { ugcVisibilityForVisitor }, alice)).status, 204);
+				await vi.waitFor(async () => {
+					const result = await api('gallery/posts/show', { postId: aliceGalleryPost.id });
+					assert.strictEqual(result.status, ugcVisibilityForVisitor === 'none' ? 400 : 200);
+				});
+			};
+			const setAuthorPolicy = async (requireSigninToViewContents: boolean) => {
+				assert.strictEqual((await api('i/update', { requireSigninToViewContents }, author)).status, 200);
+			};
+			const assertHidden = async () => {
+				const detail = await api('gallery/posts/show', { postId: restrictedPost.id });
+				assert.strictEqual(detail.status, 400);
+				assert.strictEqual((detail.body as unknown as { error: { code: string } }).error.code, 'NO_SUCH_POST');
+				const page = await ok({ path: path(restrictedPost.id) });
+				assert.notStrictEqual(metaTag(page, 'og:title', 'property'), restrictedPost.title);
+				assert.notStrictEqual(metaTag(page, 'og:description', 'property'), restrictedPost.description);
+				assert.strictEqual(metaTag(page, 'misskey:gallery-post-id'), undefined);
+				assert.notStrictEqual(metaTag(page, 'og:image', 'property'), file.thumbnailUrl ?? file.url);
+			};
+
+			try {
+				await setAuthorPolicy(true);
+				await assertHidden();
+				assert.strictEqual((await api('gallery/posts/show', { postId: restrictedPost.id }, bob)).status, 200);
+				for (const endpoint of ['gallery/posts', 'gallery/popular', 'gallery/featured'] as const) {
+					const result = endpoint === 'gallery/popular' ? await api(endpoint, {}) : await api(endpoint, { limit: 1 });
+					assert.strictEqual(result.status, 200);
+					assert.deepStrictEqual(result.body.map(post => post.id), [aliceGalleryPost.id]);
+				}
+				const byAuthor = await api('users/gallery/posts', { userId: author.id });
+				assert.strictEqual(byAuthor.status, 200);
+				assert.deepStrictEqual(byAuthor.body, []);
+
+				await setAuthorPolicy(false);
+				await setServerPolicy('none');
+				await assertHidden();
+				assert.deepStrictEqual((await api('gallery/posts', {})).body, []);
+				const signedIn = await api('gallery/posts/show', { postId: restrictedPost.id }, bob);
+				assert.strictEqual(signedIn.status, 200);
+				assert.strictEqual(signedIn.body.title, restrictedPost.title);
+				assert.deepStrictEqual(signedIn.body.fileIds, [file.id]);
+
+				await setServerPolicy('local');
+				assert.strictEqual((await api('gallery/posts/show', { postId: restrictedPost.id })).status, 200);
+				const db = await initTestDb(true);
+				try {
+					await db.getRepository(MiUser).update(author.id, { host: 'gallery.example.test' });
+					await assertHidden();
+				} finally {
+					await db.destroy();
+				}
+			} finally {
+				await setServerPolicy('all');
+			}
 		});
 
 		test('がGETできる。(存在しないIDでも。)', async () => await ok({

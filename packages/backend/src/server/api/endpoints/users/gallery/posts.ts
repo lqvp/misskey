@@ -52,11 +52,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			const query = this.queryService.makePaginationQuery(this.galleryPostsRepository.createQueryBuilder('post'), ps.sinceId, ps.untilId, ps.sinceDate, ps.untilDate)
 				.andWhere('post.userId = :userId', { userId: ps.userId });
 
-			const posts = await query
-				.limit(ps.limit)
-				.getMany();
-
-			return await this.galleryPostEntityService.packMany(posts, me);
+			return await this.galleryPostEntityService.packQuery(query.limit(ps.limit), me);
 		});
 	}
 }
