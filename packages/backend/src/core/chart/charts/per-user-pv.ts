@@ -29,7 +29,12 @@ export default class PerUserPvChart extends Chart<typeof schema> { // eslint-dis
 
 		private chartLoggerService: ChartLoggerService,
 	) {
-		super(db, (k) => acquireChartInsertLock(redisClient, k), chartLoggerService.logger, name, schema, true);
+		super(db, (k) => acquireChartInsertLock(redisClient, k), chartLoggerService.logger, name, schema, true, {
+			// Analytics are best effort under load. Bound both database fan-out
+			// and the number of unique keys retained across all profiles.
+			groups: 1024,
+			uniqueKeys: 32767,
+		});
 	}
 
 	protected async tickMajor(): Promise<Partial<KVs<typeof schema>>> {

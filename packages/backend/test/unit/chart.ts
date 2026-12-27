@@ -10,6 +10,8 @@ import { describe, beforeEach, afterEach, afterAll, test, vi } from 'vitest';
 import type { Mocked } from 'vitest';
 import { DataSource } from 'typeorm';
 import * as Redis from 'ioredis';
+import Chart from '@/core/chart/core.js';
+import { entity as PerUserPvEntity, name as perUserPvName, schema as perUserPvSchema } from '@/core/chart/charts/entities/per-user-pv.js';
 import TestChart from '@/core/chart/charts/test.js';
 import TestGroupedChart from '@/core/chart/charts/test-grouped.js';
 import TestUniqueChart from '@/core/chart/charts/test-unique.js';
@@ -57,6 +59,7 @@ describe('Chart', () => {
 				TestGroupedChartEntity.hour, TestGroupedChartEntity.day,
 				TestUniqueChartEntity.hour, TestUniqueChartEntity.day,
 				TestIntersectionChartEntity.hour, TestIntersectionChartEntity.day,
+				PerUserPvEntity.hour, PerUserPvEntity.day,
 			],
 			migrations: ['../../migration/*.js'],
 		});
@@ -517,6 +520,43 @@ describe('Chart', () => {
 				});
 			});
 		});
+	});
+
+	test('Bounds pending profile views while preserving totals for admitted profiles', async () => {
+		assert.ok(db);
+		const chart = new class extends Chart<typeof perUserPvSchema> {
+			protected async tickMajor() { return {}; }
+			protected async tickMinor() { return {}; }
+
+			public view(profile: string, visitor: string) {
+				this.commit({ 'pv.visitor': 1, 'upv.visitor': [visitor] }, profile);
+			}
+		}(db, async () => () => {}, new Logger('chart'), perUserPvName, perUserPvSchema, true, { groups: 2, uniqueKeys: 2 });
+
+		chart.view('alice', 'visitor1');
+		chart.view('alice', 'visitor1');
+		chart.view('bob', 'visitor1');
+		chart.view('alice', 'visitor2'); // The shared unique key budget is full.
+		chart.view('carol', 'visitor1'); // The group budget is full.
+		const firstSave = chart.save();
+		chart.view('carol', 'visitor1'); // Arrives while the first snapshot is in flight.
+		await Promise.all([firstSave, chart.save()]);
+
+		for (const span of ['hour', 'day'] as const) {
+			for (const [profile, views, unique] of [['alice', 3, 1], ['bob', 1, 1], ['carol', 0, 0]] as const) {
+				const result = await chart.getChartRaw(span, 1, null, profile);
+				assert.deepStrictEqual(result['pv.visitor'], [views]);
+				assert.deepStrictEqual(result['upv.visitor'], [unique]);
+			}
+		}
+
+		chart.view('alice', 'visitor1');
+		await chart.save();
+		const alice = await chart.getChartRaw('day', 1, null, 'alice');
+		const carol = await chart.getChartRaw('day', 1, null, 'carol');
+		assert.deepStrictEqual(alice['pv.visitor'], [4]);
+		assert.deepStrictEqual(alice['upv.visitor'], [1]);
+		assert.deepStrictEqual(carol['upv.visitor'], [1]);
 	});
 
 	describe('Resync', () => {
