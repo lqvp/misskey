@@ -61,7 +61,7 @@ export class EmailService {
 			host: this.meta.smtpHost ?? undefined,
 			port: this.meta.smtpPort ?? undefined,
 			secure: this.meta.smtpSecure,
-			ignoreTLS: !enableAuth,
+			requireTLS: !this.meta.smtpSecure,
 			proxy: this.config.proxySmtp,
 			auth: enableAuth ? {
 				user: this.meta.smtpUser!,
