@@ -79,7 +79,7 @@ describe('API visibility', () => {
 			pub = await post(alice, { text: 'x', visibility: 'public' });
 			home = await post(alice, { text: 'x', visibility: 'home' });
 			fol = await post(alice, { text: 'x', visibility: 'followers' });
-			spe = await post(alice, { text: 'x', visibility: 'specified', visibleUserIds: [target.id] });
+			spe = await post(alice, { text: 'x #specifiedtag', visibility: 'specified', visibleUserIds: [target.id] });
 
 			// replies
 			tgt = await post(target, { text: 'y', visibility: 'public' });
@@ -163,12 +163,16 @@ describe('API visibility', () => {
 		// specified
 		test('[show] specified-postを自分が見れる', async () => {
 			const res = await show(spe.id, alice);
-			assert.strictEqual(res.body.text, 'x');
+			assert.strictEqual(res.body.text, 'x #specifiedtag');
+			assert.deepStrictEqual(res.body.tags, ['specifiedtag']);
+			assert.deepStrictEqual(res.body.mentions, [target.id]);
 		});
 
 		test('[show] specified-postを指定ユーザーが見れる', async () => {
 			const res = await show(spe.id, target);
-			assert.strictEqual(res.body.text, 'x');
+			assert.strictEqual(res.body.text, 'x #specifiedtag');
+			assert.deepStrictEqual(res.body.tags, ['specifiedtag']);
+			assert.deepStrictEqual(res.body.mentions, [target.id]);
 		});
 
 		test('[show] specified-postをフォロワーが見れない', async () => {
@@ -179,6 +183,9 @@ describe('API visibility', () => {
 		test('[show] specified-postを非フォロワーが見れない', async () => {
 			const res = await show(spe.id, other);
 			assert.strictEqual(res.body.isHidden, true);
+			assert.strictEqual(res.body.visibleUserIds, undefined);
+			assert.strictEqual(res.body.mentions, undefined);
+			assert.strictEqual(res.body.tags, undefined);
 		});
 
 		test('[show] specified-postを未認証が見れない', async () => {
@@ -186,6 +193,34 @@ describe('API visibility', () => {
 			assert.strictEqual(res.body.isHidden, true);
 		});
 		//#endregion
+
+		test('[favorites] omits tags and mentions for notes hidden by the author', async () => {
+			const author = await signup({ username: 'privacyauthor' });
+			const note = await post(author, { text: '@target #favoritetag' });
+			const favorite = await api('notes/favorites/create', { noteId: note.id }, other);
+			assert.strictEqual(favorite.status, 204);
+
+			const before = await api('i/favorites', {}, other);
+			assert.strictEqual(before.status, 200);
+			const visible = before.body.find(entry => entry.note.id === note.id)?.note;
+			assert.deepStrictEqual(visible?.tags, ['favoritetag']);
+			assert.deepStrictEqual(visible?.mentions, [target.id]);
+
+			const update = await api('i/update', {
+				makeNotesHiddenBefore: Math.ceil(Date.parse(note.createdAt) / 1000),
+			}, author);
+			assert.strictEqual(update.status, 200);
+
+			const hidden = await vi.waitFor(async () => {
+				const after = await api('i/favorites', {}, other);
+				assert.strictEqual(after.status, 200);
+				const favoriteNote = after.body.find(entry => entry.note.id === note.id)?.note;
+				assert.strictEqual(favoriteNote?.isHidden, true);
+				return favoriteNote;
+			});
+			assert.strictEqual(hidden.tags, undefined);
+			assert.strictEqual(hidden.mentions, undefined);
+		});
 
 		//#region show reply
 		// public
