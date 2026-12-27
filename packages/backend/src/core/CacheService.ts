@@ -183,9 +183,24 @@ export class CacheService implements OnApplicationShutdown {
 					this.userFollowingsCache.delete(body.followerId);
 					break;
 				}
+				case 'unfollow': {
+					this.userFollowingsCache.deleteLocal(body.followerId);
+					break;
+				}
 				default:
 					break;
 			}
+		}
+	}
+
+	/** Check authorization on the primary so neither cache nor replica lag can extend access. */
+	@bindThis
+	public async hasCurrentFollow(followerId: MiUser['id'], followeeId: MiUser['id']): Promise<boolean> {
+		const runner = this.followingsRepository.manager.dataSource.createQueryRunner('master');
+		try {
+			return await runner.manager.exists(this.followingsRepository.target, { where: { followerId, followeeId } });
+		} finally {
+			await runner.release();
 		}
 	}
 
