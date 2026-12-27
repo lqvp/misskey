@@ -63,8 +63,6 @@ const camelToSnake = (str: string): string => {
 	return str.replace(/([A-Z])/g, s => '_' + s.charAt(0).toLowerCase());
 };
 
-const removeDuplicates = (array: any[]) => Array.from(new Set(array));
-
 const COLUMN_RANGE_LIMITS = {
 	small: { min: -32768, max: 32767 }, // smallint
 	medium: { min: -2147483648, max: 2147483647 }, // integer
@@ -104,6 +102,9 @@ const buildIncrementExpression = (columnName: string, value: number, range?: Val
 type Commit<S extends Schema> = {
 	[K in keyof S]?: S[K]['uniqueIncrement'] extends true ? string[] : number;
 };
+
+type PendingDiff = Record<string, number | Set<string>>;
+type PendingLimits = { groups: number; uniqueKeys: number; };
 
 export type KVs<S extends Schema> = {
 	[K in keyof S]: number;
@@ -180,10 +181,9 @@ export default abstract class Chart<T extends Schema> {
 	public schema: T;
 
 	private name: string;
-	private buffer: {
-		diff: Commit<T>;
-		group: string | null;
-	}[] = [];
+	private buffer = new Map<string | null, PendingDiff>();
+	private pendingUniqueKeys = 0;
+	private saving: Promise<void> | undefined;
 	// ↓にしたいけどfindOneとかで型エラーになる
 	//private repositoryForHour: Repository<RawRecord<T>> & MiRepository<RawRecord<T>>;
 	//private repositoryForDay: Repository<RawRecord<T>> & MiRepository<RawRecord<T>>;
@@ -308,6 +308,7 @@ export default abstract class Chart<T extends Schema> {
 		name: string,
 		schema: T,
 		grouped = false,
+		private pendingLimits?: PendingLimits,
 	) {
 		this.name = name;
 		this.schema = schema;
@@ -446,17 +447,53 @@ export default abstract class Chart<T extends Schema> {
 	}
 
 	protected commit(diff: Commit<T>, group: string | null = null): void {
-		for (const [k, v] of Object.entries(diff)) {
-			if (v == null || v === 0 || (Array.isArray(v) && v.length === 0)) delete diff[k];
+		let pending = this.buffer.get(group);
+		if (pending == null) {
+			if (this.pendingLimits && this.buffer.size >= this.pendingLimits.groups) return;
+			pending = Object.create(null) as PendingDiff;
+			this.buffer.set(group, pending);
 		}
-		this.buffer.push({
-			diff, group,
-		});
+
+		for (const [key, value] of Object.entries(diff)) {
+			if (typeof value === 'number' && value !== 0) {
+				pending[key] = ((pending[key] as number | undefined) ?? 0) + value;
+			} else if (Array.isArray(value) && value.length > 0) {
+				const keys = (pending[key] as Set<string> | undefined) ?? new Set<string>();
+				for (const item of value) {
+					if (this.pendingLimits && this.pendingUniqueKeys >= this.pendingLimits.uniqueKeys) break;
+					if (!keys.has(item)) {
+						keys.add(item);
+						if (this.pendingLimits) this.pendingUniqueKeys++;
+					}
+				}
+				if (keys.size > 0) pending[key] = keys;
+			}
+		}
 	}
 
 	@bindThis
 	public async save(): Promise<void> {
-		if (this.buffer.length === 0) {
+		if (this.pendingLimits == null) return this.flush();
+		// Keep at most one detached snapshot while the database is slow.
+		if (this.saving != null) return this.saving;
+		this.saving = this.flush();
+		try {
+			await this.saving;
+		} finally {
+			this.saving = undefined;
+		}
+	}
+
+	private async savePair<A, B>(hour: Promise<A>, day: Promise<B>): Promise<[A, B]> {
+		if (this.pendingLimits == null) return Promise.all([hour, day]);
+		const [hourResult, dayResult] = await Promise.allSettled([hour, day]);
+		if (hourResult.status === 'rejected') throw hourResult.reason;
+		if (dayResult.status === 'rejected') throw dayResult.reason;
+		return [hourResult.value, dayResult.value];
+	}
+
+	private async flush(): Promise<void> {
+		if (this.buffer.size === 0) {
 			this.logger.info(`${this.name}: Write skipped`);
 			return;
 		}
@@ -466,7 +503,8 @@ export default abstract class Chart<T extends Schema> {
 		// バッファに残し続けると失敗し続けた場合に際限なく積み上がり、メモリリークになるため。
 		// (この処理が始まった後に追加された分は次回の書き込み対象になる)
 		const buffer = this.buffer;
-		this.buffer = [];
+		this.buffer = new Map();
+		this.pendingUniqueKeys = 0;
 
 		// TODO: 前の時間のログがbufferにあった場合のハンドリング
 		// 例えば、save が20分ごとに行われるとして、前回行われたのは 01:50 だったとする。
@@ -474,19 +512,17 @@ export default abstract class Chart<T extends Schema> {
 		// そのログは本来は 01:00~ のログとしてDBに保存されて欲しいのに、02:00~ のログ扱いになってしまう。
 		// これを回避するための実装は複雑になりそうなため、一旦保留。
 
-		const update = async (logHour: RawRecord<T>, logDay: RawRecord<T>): Promise<void> => {
-			const finalDiffs = {} as Record<string, number | string[]>;
-
-			for (const diff of buffer.filter(q => q.group == null || (q.group === logHour.group)).map(q => q.diff)) {
-				for (const [k, v] of Object.entries(diff)) {
-					if (finalDiffs[k] == null) {
-						finalDiffs[k] = v;
-					} else {
-						if (typeof finalDiffs[k] === 'number') {
-							(finalDiffs[k] as number) += v as number;
-						} else {
-							(finalDiffs[k] as string[]) = (finalDiffs[k] as string[]).concat(v);
-						}
+		const update = async (logHour: RawRecord<T>, logDay: RawRecord<T>, group: string | null): Promise<void> => {
+			const diff = buffer.get(group)!;
+			const common = group == null ? undefined : buffer.get(null);
+			const finalDiffs = common == null ? diff : { ...common, ...diff };
+			if (common != null) {
+				for (const [key, value] of Object.entries(diff)) {
+					const shared = common[key];
+					if (typeof value === 'number' && typeof shared === 'number') {
+						finalDiffs[key] = shared + value;
+					} else if (shared instanceof Set && value instanceof Set) {
+						finalDiffs[key] = new Set([...shared, ...value]);
 					}
 				}
 			}
@@ -501,24 +537,27 @@ export default abstract class Chart<T extends Schema> {
 						queryForHour[name] = () => exp;
 						queryForDay[name] = () => exp;
 					}
-				} else if (Array.isArray(v) && v.length > 0) { // ユニークインクリメント
+				} else {
+					const name = COLUMN_PREFIX + k.replaceAll('.', COLUMN_DELIMITER) as keyof Columns<T>;
 					const tempColumnName = UNIQUE_TEMP_COLUMN_PREFIX + k.replaceAll('.', COLUMN_DELIMITER) as string & keyof TempColumnsForUnique<T>;
-					const itemsForHour = v.filter(item => !(logHour[tempColumnName] as unknown as string[]).includes(item)).map(item => sqlStringEscape(item));
-					const itemsForDay = v.filter(item => !(logDay[tempColumnName] as unknown as string[]).includes(item)).map(item => sqlStringEscape(item));
+					const hourKeys = new Set(logHour[tempColumnName] as unknown as string[]);
+					const dayKeys = new Set(logDay[tempColumnName] as unknown as string[]);
+					const itemsForHour: string[] = [];
+					const itemsForDay: string[] = [];
+					for (const item of v) {
+						if (!hourKeys.has(item)) {
+							hourKeys.add(item);
+							itemsForHour.push(sqlStringEscape(item));
+						}
+						if (!dayKeys.has(item)) {
+							dayKeys.add(item);
+							itemsForDay.push(sqlStringEscape(item));
+						}
+					}
 					if (itemsForHour.length > 0) queryForHour[tempColumnName] = () => `array_cat("${tempColumnName}", ARRAY[${itemsForHour.join(',')}]::varchar[])`;
 					if (itemsForDay.length > 0) queryForDay[tempColumnName] = () => `array_cat("${tempColumnName}", ARRAY[${itemsForDay.join(',')}]::varchar[])`;
-				}
-			}
-
-			// bake cardinality
-			for (const [k, v] of Object.entries(finalDiffs)) {
-				if (this.schema[k].uniqueIncrement) {
-					const name = COLUMN_PREFIX + k.replaceAll('.', COLUMN_DELIMITER) as keyof Columns<T>;
-					const tempColumnName = UNIQUE_TEMP_COLUMN_PREFIX + k.replaceAll('.', COLUMN_DELIMITER) as keyof TempColumnsForUnique<T>;
-					const cardinalityOfHour = new Set([...(v as string[]), ...(logHour[tempColumnName] as unknown as string[])]).size;
-					const cardinalityOfDay = new Set([...(v as string[]), ...(logDay[tempColumnName] as unknown as string[])]).size;
-					queryForHour[name] = clampToColumnRange(cardinalityOfHour, this.schema[k].range);
-					queryForDay[name] = clampToColumnRange(cardinalityOfDay, this.schema[k].range);
+					queryForHour[name] = clampToColumnRange(hourKeys.size, this.schema[k].range);
+					queryForDay[name] = clampToColumnRange(dayKeys.size, this.schema[k].range);
 				}
 			}
 
@@ -530,13 +569,13 @@ export default abstract class Chart<T extends Schema> {
 					const name = COLUMN_PREFIX + k.replaceAll('.', COLUMN_DELIMITER) as keyof Columns<T>;
 					const firstKey = intersection[0];
 					const firstTempColumnName = UNIQUE_TEMP_COLUMN_PREFIX + firstKey.replaceAll('.', COLUMN_DELIMITER) as keyof TempColumnsForUnique<T>;
-					const firstValues = finalDiffs[firstKey] as string[] | undefined;
+					const firstValues = finalDiffs[firstKey] as Set<string> | undefined;
 					const currentValuesForHour = new Set([...(firstValues ?? []), ...(logHour[firstTempColumnName] as unknown as string[])]);
 					const currentValuesForDay = new Set([...(firstValues ?? []), ...(logDay[firstTempColumnName] as unknown as string[])]);
 					for (let i = 1; i < intersection.length; i++) {
 						const targetKey = intersection[i];
 						const targetTempColumnName = UNIQUE_TEMP_COLUMN_PREFIX + targetKey.replaceAll('.', COLUMN_DELIMITER) as keyof TempColumnsForUnique<T>;
-						const targetValues = finalDiffs[targetKey] as string[] | undefined;
+						const targetValues = finalDiffs[targetKey] as Set<string> | undefined;
 						const targetValuesForHour = new Set([...(targetValues ?? []), ...(logHour[targetTempColumnName] as unknown as string[])]);
 						const targetValuesForDay = new Set([...(targetValues ?? []), ...(logDay[targetTempColumnName] as unknown as string[])]);
 						currentValuesForHour.forEach(v => {
@@ -552,7 +591,7 @@ export default abstract class Chart<T extends Schema> {
 			}
 
 			// ログ更新
-			await Promise.all([
+			await this.savePair(
 				this.repositoryForHour.createQueryBuilder()
 					.update()
 					.set(queryForHour as any)
@@ -563,20 +602,24 @@ export default abstract class Chart<T extends Schema> {
 					.set(queryForDay as any)
 					.where('id = :id', { id: logDay.id })
 					.execute(),
-			]);
+			);
 
 			this.logger.info(`${this.name + (logHour.group ? `:${logHour.group}` : '')}: Updated`);
 		};
 
-		const groups = removeDuplicates(buffer.map(log => log.group));
+		const writes = Array.from(buffer.keys(), group => this.savePair(
+			this.claimCurrentLog(group, 'hour'),
+			this.claimCurrentLog(group, 'day'),
+		).then(([logHour, logDay]) => update(logHour, logDay, group)));
 
-		await Promise.all(
-			groups.map(group =>
-				Promise.all([
-					this.claimCurrentLog(group, 'hour'),
-					this.claimCurrentLog(group, 'day'),
-				]).then(([logHour, logDay]) =>
-					update(logHour, logDay))));
+		if (this.pendingLimits == null) {
+			await Promise.all(writes);
+		} else {
+			// Keep the snapshot in flight until every profile write has finished.
+			const results = await Promise.allSettled(writes);
+			const failure = results.find(result => result.status === 'rejected');
+			if (failure?.status === 'rejected') throw failure.reason;
+		}
 	}
 
 	@bindThis
