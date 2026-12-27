@@ -39,6 +39,12 @@ export class MainChannel extends Channel {
 	@bindThis
 	private async onData(data: EventTypesToEventPayload<MainEventTypes>) {
 		switch (data.type) {
+			case 'driveFileCreated':
+			case 'urlUploadFinished': {
+				const token = this.connection.token;
+				if (token && !token.permission.includes('read:drive')) return;
+				break;
+			}
 			case 'notification': {
 				// Ignore notifications from instances the user has muted
 				if (isUserFromMutedInstance(data.body, this.userMutedInstances)) return;
